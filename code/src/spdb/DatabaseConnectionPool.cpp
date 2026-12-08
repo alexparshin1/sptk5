@@ -63,82 +63,136 @@ DatabaseConnectionPool::~DatabaseConnectionPool()
 
 void DatabaseConnectionPoolCore::shutdown()
 {
-    const scoped_lock lock(mutex);
-    destroyed = true;
-    // Closing can throw (busy database, network failure). A destructor must never propagate.
-    // Connections still checked out must survive the pool: drop them from the pool's list but
-    // leave the shared_ptr held by their AutoDatabaseConnection intact.
-    vector<SPoolDatabaseConnection> stillBorrowed;
-    connections.each([this, &stillBorrowed](const SPoolDatabaseConnection& connection)
-                     {
-                         if (borrowed.find(connection.get()) != borrowed.end())
-                         {
-                             stillBorrowed.push_back(connection);
-                             return true;
-                         }
-                         try
-                         {
-                             if (connection->active())
-                             {
-                                 connection->close();
-                             }
-                         }
-                         catch (const Exception& e)
-                         {
-                             CERR(e.what());
-                         }
-                         return true;
-                     });
-    for (auto& connection: stillBorrowed)
     {
-        connections.remove(connection);
+        const scoped_lock lock(mutex);
+        destroyed = true;
+        // Closing can throw (busy database, network failure). A destructor must never propagate.
+        // Connections still checked out must survive the pool: drop them from the pool's list but
+        // leave the shared_ptr held by their AutoDatabaseConnection intact.
+        vector<SPoolDatabaseConnection> stillBorrowed;
+        connections.each([this, &stillBorrowed](const SPoolDatabaseConnection& connection)
+                         {
+                             if (borrowed.find(connection.get()) != borrowed.end())
+                             {
+                                 stillBorrowed.push_back(connection);
+                                 return true;
+                             }
+                             try
+                             {
+                                 if (connection->active())
+                                 {
+                                     connection->close();
+                                 }
+                             }
+                             catch (const Exception& e)
+                             {
+                                 CERR(e.what());
+                             }
+                             return true;
+                         });
+        for (auto& connection: stillBorrowed)
+        {
+            connections.remove(connection);
+        }
+        pool.clear();
+        connections.clear();
     }
-    pool.clear();
-    connections.clear();
+    // Outside the lock: a borrower waiting for a connection must wake and see the pool gone, not
+    // sit out its whole timeout.
+    available.notify_all();
 }
 
 SPoolDatabaseConnection DatabaseConnectionPoolCore::create(const String& connectionString,
                                                            const size_t maxConnections,
                                                            const chrono::milliseconds connectionTimeout)
 {
-    // The size check, creation and registration must be one atomic operation: without the lock two
-    // threads can both see a free slot and exceed maxConnections.
-    const scoped_lock lock(mutex);
+    unique_lock lock(mutex);
     if (destroyed)
     {
         return {};
     }
 
-    if (connections.size() < maxConnections && pool.empty())
+    // A free connection, taken at once: the common case by far.
+    if (!pool.empty())
     {
-        auto connection = SPoolDatabaseConnection(
-            createConnection(connectionString.c_str(),
-                             chrono::duration_cast<chrono::seconds>(connectionTimeout).count()),
-            [self = shared_from_this()](PoolDatabaseConnection* conn)
-            {
-                try
+        SPoolDatabaseConnection connection;
+        if (pool.pop_front(connection, chrono::milliseconds(0)) && connection != nullptr)
+        {
+            borrowed.insert(connection.get());
+            return connection;
+        }
+    }
+
+    // Below the cap, a new connection may be made. The slot is reserved under the lock and the
+    // connection itself is created outside it: connecting blocks for as long as the server takes,
+    // and holding the pool's mutex across that wait would stop every other borrower - including
+    // the ones holding the connections a waiter is waiting for.
+    if (connections.size() + creating < maxConnections)
+    {
+        ++creating;
+        lock.unlock();
+
+        SPoolDatabaseConnection connection;
+        try
+        {
+            connection = SPoolDatabaseConnection(
+                createConnection(connectionString.c_str(),
+                                 chrono::duration_cast<chrono::seconds>(connectionTimeout).count()),
+                [self = shared_from_this()](PoolDatabaseConnection* conn)
                 {
-                    if (conn->active())
+                    try
                     {
-                        conn->close();
+                        if (conn->active())
+                        {
+                            conn->close();
+                        }
                     }
-                }
-                catch (const Exception& e)
-                {
-                    CERR(e.what());
-                }
-                if (self->destroyConnection != nullptr)
-                {
-                    self->destroyConnection(conn);
-                }
-            });
+                    catch (const Exception& e)
+                    {
+                        CERR(e.what());
+                    }
+                    if (self->destroyConnection != nullptr)
+                    {
+                        self->destroyConnection(conn);
+                    }
+                });
+        }
+        catch (...)
+        {
+            lock.lock();
+            --creating;
+            available.notify_one();
+            throw;
+        }
+
+        lock.lock();
+        --creating;
+        available.notify_one();
+        if (connection == nullptr || destroyed)
+        {
+            // Not registered: the shared_ptr goes out of scope and its deleter closes the driver
+            // instance. A failed connect is reported as an empty connection, as it always was.
+            return {};
+        }
         connections.push_back(connection);
         borrowed.insert(connection.get());
         return connection;
     }
 
+    // At the cap with nothing free: wait for a release, and wait without the lock. The release
+    // itself needs this mutex, so a waiter that held it would block the very act that could end
+    // its wait - which is exactly what used to turn a busy pool into a minute-long outage.
+    if (!available.wait_for(lock, connectionTimeout, [this] { return destroyed || !pool.empty(); }))
+    {
+        return {};
+    }
+    if (destroyed)
+    {
+        return {};
+    }
+
     SPoolDatabaseConnection connection;
-    if (pool.pop_front(connection, connectionTimeout))
+    if (pool.pop_front(connection, chrono::milliseconds(0)) && connection != nullptr)
     {
         borrowed.insert(connection.get());
         return connection;
@@ -148,14 +202,18 @@ SPoolDatabaseConnection DatabaseConnectionPoolCore::create(const String& connect
 
 void DatabaseConnectionPoolCore::release(const SPoolDatabaseConnection& connection)
 {
-    const scoped_lock lock(mutex);
-    borrowed.erase(connection.get());
-    if (connection == nullptr || destroyed)
     {
-        // The pool is gone: the connection's shared_ptr deleter will release the driver instance.
-        return;
+        const scoped_lock lock(mutex);
+        borrowed.erase(connection.get());
+        if (connection == nullptr || destroyed)
+        {
+            // The pool is gone: the connection's shared_ptr deleter will release the driver instance.
+            return;
+        }
+        pool.push_back(connection);
     }
-    pool.push_back(connection);
+    // Outside the lock: a waiter woken here must find the mutex free to take the connection.
+    available.notify_one();
 }
 
 void DatabaseConnectionPool::load()

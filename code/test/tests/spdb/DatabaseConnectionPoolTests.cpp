@@ -38,7 +38,11 @@
 #include "sptk5/db/DatabaseTests.h"
 
 #include <gtest/gtest.h>
+#include <atomic>
+#include <chrono>
+#include <memory>
 #include <queue>
+#include <thread>
 #include <sptk5/cutils>
 #include <sptk5/db/DatabaseConnectionPool.h>
 #include <sptk5/db/Query.h>
@@ -204,6 +208,59 @@ TEST(DatabaseConnectionPoolTests,createConnectionsTimeout)
     catch (const Exception& e)
     {
         CERR(e.what());
+    }
+}
+
+TEST(DatabaseConnectionPoolTests, waitingBorrowerDoesNotBlockTheRelease)
+{
+    // Two connections, three borrowers: the third waits. With that wait held under the pool's own
+    // mutex - as it was - the borrower returning a connection blocks on the same mutex, so nothing
+    // can make progress until the acquire timeout. That is the defect that stalled a broker's
+    // authentication for a minute at a time once the number of concurrent borrowers passed the
+    // number of connections.
+    const DatabaseConnectionString connectionString = DatabaseTests::tests().connectionString("sqlite3");
+    if (connectionString.empty())
+    {
+        GTEST_SKIP() << "SQLite3 connection is not defined";
+    }
+
+    try
+    {
+        DatabaseConnectionPool pool(connectionString.toString(), 2, chrono::milliseconds(2000));
+
+        auto first = make_unique<AutoDatabaseConnection>(pool);
+        auto second = make_unique<AutoDatabaseConnection>(pool);
+
+        atomic_bool acquired {false};
+        thread      waiter([&]
+                           {
+                               try
+                               {
+                                   AutoDatabaseConnection third(pool);
+                                   acquired.store(true);
+                               }
+                               catch (const exception&)
+                               {
+                                   acquired.store(false);
+                               }
+                           });
+
+        // Long enough for the waiter to find the pool empty and start waiting.
+        this_thread::sleep_for(chrono::milliseconds(200));
+
+        const auto started = chrono::steady_clock::now();
+        first.reset(); // Return one: the waiting borrower must receive it.
+        waiter.join();
+        const auto elapsed = chrono::steady_clock::now() - started;
+
+        EXPECT_TRUE(acquired.load()) << "the returned connection never reached the waiting borrower";
+        EXPECT_LT(elapsed, chrono::seconds(1)) << "returning a connection waited out the acquire timeout";
+
+        second.reset();
+    }
+    catch (const Exception& e)
+    {
+        FAIL() << "Pool concurrency test failed: " << e.what();
     }
 }
 

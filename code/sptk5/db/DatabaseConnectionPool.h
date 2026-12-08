@@ -45,6 +45,7 @@
 #include <sptk5/threads/SynchronizedQueue.h>
 
 #include <atomic>
+#include <condition_variable>
 #include <memory>
 #include <mutex>
 #include <set>
@@ -66,6 +67,8 @@ struct SP_EXPORT DatabaseConnectionPoolCore
     : public std::enable_shared_from_this<DatabaseConnectionPoolCore>
 {
     std::mutex                                         mutex;
+    /// Signalled whenever a connection returns to the pool or the pool is shut down.
+    std::condition_variable                            available;
     std::shared_ptr<DatabaseDriver>                    driver;
     CreateDriverInstance*                              createConnection {nullptr};
     DestroyDriverInstance*                             destroyConnection {nullptr};
@@ -74,6 +77,8 @@ struct SP_EXPORT DatabaseConnectionPoolCore
     SynchronizedList<SPoolDatabaseConnection>          connections;
     std::atomic<bool>                                  destroyed {false};
     std::set<PoolDatabaseConnection*>                  borrowed;  ///< Handed out, not in the pool.
+    /// Slots reserved for connections being created outside the lock, counted towards the cap.
+    size_t                                             creating {0};
 
     SPoolDatabaseConnection create(const String& connectionString, size_t maxConnections,
                                    std::chrono::milliseconds connectionTimeout);
