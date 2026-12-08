@@ -111,6 +111,25 @@ void testSqlParserPerformance(const String& dbName)
     }
 }
 
+void testBulkInsertWithoutInsertedIds(const String& dbName)
+{
+    const DatabaseConnectionString connectionString = DatabaseTests::tests().connectionString(dbName.toLowerCase());
+
+    if (connectionString.empty())
+    {
+        FAIL() << dbName << " connection is not defined";
+    }
+
+    try
+    {
+        DatabaseTests::testBulkInsertWithoutInsertedIds(connectionString);
+    }
+    catch (const Exception& e)
+    {
+        FAIL() << connectionString.toString(false) << ": " << e.what();
+    }
+}
+
 void testDDL(const String& dbName)
 {
     const DatabaseConnectionString connectionString = DatabaseTests::tests().connectionString(dbName.toLowerCase());
@@ -358,6 +377,11 @@ TEST(PostgreSQLConnectionTests,ddl)
 TEST(PostgreSQLConnectionTests,bulkInsert)
 {
     testBulkInsert("PostgreSQL");
+}
+
+TEST(PostgreSQLConnectionTests,bulkInsertWithoutInsertedIds)
+{
+    testBulkInsertWithoutInsertedIds("PostgreSQL");
 }
 
 TEST(PostgreSQLConnectionTests,bulkParallelInsert)
@@ -649,6 +673,11 @@ TEST(MySQLConnectionTests,bulkInsert)
     testBulkInsert("MySQL");
 }
 
+TEST(MySQLConnectionTests,bulkInsertWithoutInsertedIds)
+{
+    testBulkInsertWithoutInsertedIds("MySQL");
+}
+
 TEST(MySQLConnectionTests,bulkParallelInsert)
 {
     testParallelInsert("MySQL");
@@ -866,6 +895,11 @@ TEST(MSSQLConnectionTests,bulkInsert)
     testBulkInsert("MSSQL");
 }
 
+TEST(MSSQLConnectionTests,bulkInsertWithoutInsertedIds)
+{
+    testBulkInsertWithoutInsertedIds("MSSQL");
+}
+
 TEST(MSSQLConnectionTests,bulkParallelInsert)
 {
     testParallelInsert("MSSQL");
@@ -959,6 +993,11 @@ TEST(SQLite3ConnectionTests,ddl)
 TEST(SQLite3ConnectionTests,bulkInsert)
 {
     testBulkInsert("SQLite3");
+}
+
+TEST(SQLite3ConnectionTests,bulkInsertWithoutInsertedIds)
+{
+    testBulkInsertWithoutInsertedIds("SQLite3");
 }
 
 TEST(SQLite3ConnectionTests,bulkInsertPerformance)

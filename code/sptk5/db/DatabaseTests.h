@@ -159,6 +159,16 @@ public:
     static void testBulkInsertErrors(const DatabaseConnectionString& connectionString);
 
     /**
+     * @brief Test a bulk insert that names the auto-increment key but does not ask for its values.
+     *
+     * Such a statement still carries RETURNING, and a connection that stops reading it after the
+     * first row inserts nothing on every batch that follows - without raising anything. Repeated
+     * inserts into one BulkQuery are the whole of the test.
+     * @param connectionString Database connection string.
+     */
+    static void testBulkInsertWithoutInsertedIds(const DatabaseConnectionString& connectionString);
+
+    /**
      * @brief Test bulk insert operation performance.
      * @param connectionString  Database connection string.
      * @param recordCount       Records to insert during test.

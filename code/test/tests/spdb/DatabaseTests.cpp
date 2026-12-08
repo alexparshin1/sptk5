@@ -38,6 +38,7 @@
 #include <sptk5/Printer.h>
 #include <sptk5/threads/JoiningThread.h>
 #include <sptk5/cutils>
+#include <sptk5/db/BulkQuery.h>
 #include <sptk5/db/DatabaseConnectionPool.h>
 #include <sptk5/db/DatabaseTests.h>
 #include <sptk5/db/InsertQuery.h>
@@ -868,6 +869,40 @@ void DatabaseTests::testBulkInsert(const DatabaseConnectionString& connectionStr
     countRows.close();
     EXPECT_EQ(0, rowCount);
 }
+void DatabaseTests::testBulkInsertWithoutInsertedIds(const DatabaseConnectionString& connectionString)
+{
+    DatabaseConnectionPool   connectionPool(connectionString.toString());
+    const DatabaseConnection databaseConnection = connectionPool.getConnection();
+
+    createTestTable(databaseConnection, false, false);
+
+    const Strings columnNames({"name", "position_name", "hire_date"});
+
+    VariantVector row;
+    row.emplace_back("Alex");
+    row.emplace_back("Programmer");
+    row.emplace_back("01-JAN-2014");
+    std::vector<VariantVector> data(3, row);
+
+    // The statement names the auto-increment column and therefore carries RETURNING, but the
+    // caller does not ask for the values. Four batches through one object: before the fix every
+    // batch after the first inserted nothing, and the connection reported no error at all.
+    BulkQuery insert(databaseConnection->connection(), "gtest_temp_table", "id", columnNames, data.size());
+
+    constexpr int batchCount = 4;
+    for (int batch = 0; batch < batchCount; ++batch)
+        insert.insertRows(data);
+
+    Query countRows(databaseConnection, "SELECT COUNT(*) FROM gtest_temp_table");
+    countRows.open();
+    const auto insertedRows = countRows[0].asInteger();
+    countRows.close();
+
+    EXPECT_EQ(static_cast<int>(data.size()) * batchCount, insertedRows);
+
+    dropTable(databaseConnection, "gtest_temp_table");
+}
+
 void DatabaseTests::testBulkInsertErrors(const DatabaseConnectionString& connectionString)
 {
     DatabaseConnectionPool   connectionPool(connectionString.toString());

@@ -400,46 +400,50 @@ size_t BulkQuery::insertGroupRows(Query& insertQuery, const span<const VariantVe
 
     appendParameterValuesFromRows(insertQuery, rows, insertedIds, serialColumnIndex, reservedIdOffset, rowCount, rowSize, columnCount);
 
-    if (captureInsertedIds && !sequenceReturnedIds)
+    // A statement that carries RETURNING produces a result set, and the connection has to read it
+    // to the end before it runs anything else. exec() stops at the first row - PostgreSQL executes
+    // these statements in single-row mode, so the rest of the rows and the command completion stay
+    // pending, and every later insert on that connection inserts nothing and raises nothing. The
+    // rows are therefore always drained, and collected only when the caller asked for them.
+    const auto statementReturnsRows = !m_serialColumnName.empty() && insertReturnsIds;
+
+    if (statementReturnsRows && !sequenceReturnedIds)
     {
-        if (insertReturnsIds)
+        insertQuery.open();
+        while (!insertQuery.eof())
         {
-            insertQuery.open();
-            while (!insertQuery.eof())
-            {
-                if (insertedIds != nullptr)
-                {
-                    insertedIds->push_back(insertQuery[0].asInt64());
-                }
-                insertQuery.next();
-            }
-            insertQuery.close();
-        }
-        else
-        {
-            // LAST_INSERT_ID() and last_insert_rowid() are connection-local: another
-            // connection inserting concurrently cannot change the value this one sees.
-            // A table lock is therefore unnecessary here - and on MySQL LOCK/UNLOCK
-            // TABLES implicitly commits the transaction that wraps the whole batch.
-            insertQuery.exec();
-
-            auto lastInsertedId = m_lastInsertedIdQuery.scalar().asInt64();
-
-            auto firstInsertedId = lastInsertedId - rowCount + 1;
-
-            if (conn->connectionType() == MYSQL)
-            {
-                // A special case for MySQL: multi-row insert returns the first row id
-                firstInsertedId = lastInsertedId;
-                lastInsertedId += rowCount - 1;
-            }
-
             if (insertedIds != nullptr)
             {
-                for (auto insertedId = firstInsertedId; insertedId <= lastInsertedId; ++insertedId)
-                {
-                    insertedIds->push_back(insertedId);
-                }
+                insertedIds->push_back(insertQuery[0].asInt64());
+            }
+            insertQuery.next();
+        }
+        insertQuery.close();
+    }
+    else if (captureInsertedIds && !sequenceReturnedIds)
+    {
+        // LAST_INSERT_ID() and last_insert_rowid() are connection-local: another connection
+        // inserting concurrently cannot change the value this one sees. A table lock is therefore
+        // unnecessary here - and on MySQL LOCK/UNLOCK TABLES implicitly commits the transaction
+        // that wraps the whole batch.
+        insertQuery.exec();
+
+        auto lastInsertedId = m_lastInsertedIdQuery.scalar().asInt64();
+
+        auto firstInsertedId = lastInsertedId - rowCount + 1;
+
+        if (conn->connectionType() == MYSQL)
+        {
+            // A special case for MySQL: multi-row insert returns the first row id
+            firstInsertedId = lastInsertedId;
+            lastInsertedId += rowCount - 1;
+        }
+
+        if (insertedIds != nullptr)
+        {
+            for (auto insertedId = firstInsertedId; insertedId <= lastInsertedId; ++insertedId)
+            {
+                insertedIds->push_back(insertedId);
             }
         }
     }
