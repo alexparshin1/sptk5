@@ -37,6 +37,8 @@
 
 #include "sptk5/net/SSLKeys.h"
 #include <sptk5/Buffer.h>
+#include <cctype>
+#include <fstream>
 #include <sstream> // libc++
 
 using namespace std;
@@ -79,6 +81,7 @@ void SSLKeys::assign(const SSLKeys& other)
     m_password = other.m_password;
     m_caFileName = other.m_caFileName;
     m_pskFileName = other.m_pskFileName;
+    m_pskIdentities = other.m_pskIdentities;
     m_verifyMode = other.m_verifyMode;
     m_verifyDepth = other.m_verifyDepth;
 }
@@ -119,6 +122,24 @@ void SSLKeys::setPskFileName(filesystem::path pskFileName)
     m_pskFileName = std::move(pskFileName);
 }
 
+void SSLKeys::setPskIdentities(std::map<std::string, std::string> identities)
+{
+    const scoped_lock lock(m_mutex);
+    m_pskIdentities = std::move(identities);
+}
+
+std::map<std::string, std::string> SSLKeys::pskIdentities() const
+{
+    const scoped_lock lock(m_mutex);
+    return m_pskIdentities;
+}
+
+bool SSLKeys::hasPskIdentities() const
+{
+    const scoped_lock lock(m_mutex);
+    return !m_pskIdentities.empty();
+}
+
 int SSLKeys::verifyMode() const
 {
     const scoped_lock lock(m_mutex);
@@ -131,6 +152,96 @@ int SSLKeys::verifyDepth() const
     return m_verifyDepth;
 }
 
+namespace {
+/// Value of one hexadecimal digit, or -1 when it is not one.
+int pskHexDigit(const char c)
+{
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+} // namespace
+
+std::map<std::string, std::string> SSLKeys::readPskIdentities(const filesystem::path& pskFileName)
+{
+    std::ifstream file(pskFileName);
+    if (!file)
+    {
+        throw Exception("Can't read the pre-shared key file " + pskFileName.string());
+    }
+
+    std::map<std::string, std::string> keys;
+
+    std::string line;
+    size_t      lineNumber = 0;
+    while (std::getline(file, line))
+    {
+        ++lineNumber;
+
+        if (const auto start = line.find_first_not_of(" \t\r"); start == std::string::npos)
+        {
+            continue;
+        }
+        else
+        {
+            line.erase(0, start);
+        }
+        if (line.front() == '#')
+        {
+            continue;
+        }
+
+        const auto separator = line.find(':');
+        if (separator == std::string::npos || separator == 0 || separator + 1 >= line.size())
+        {
+            throw Exception("Pre-shared key file " + pskFileName.string() + ", line " +
+                            std::to_string(lineNumber) + ": expected identity:hex-key");
+        }
+
+        const std::string identity = line.substr(0, separator);
+        std::string       hexKey = line.substr(separator + 1);
+        while (!hexKey.empty() && std::isspace(static_cast<unsigned char>(hexKey.back())))
+        {
+            hexKey.pop_back();
+        }
+
+        if (hexKey.empty() || hexKey.size() % 2 != 0)
+        {
+            throw Exception("Pre-shared key file " + pskFileName.string() + ", line " +
+                            std::to_string(lineNumber) +
+                            ": the key must be an even number of hexadecimal digits");
+        }
+
+        std::string key;
+        key.reserve(hexKey.size() / 2);
+        for (size_t i = 0; i < hexKey.size(); i += 2)
+        {
+            const auto high = pskHexDigit(hexKey[i]);
+            const auto low = pskHexDigit(hexKey[i + 1]);
+            if (high < 0 || low < 0)
+            {
+                throw Exception("Pre-shared key file " + pskFileName.string() + ", line " +
+                                std::to_string(lineNumber) + ": the key is not hexadecimal");
+            }
+            key.push_back(static_cast<char>((high << 4) | low));
+        }
+
+        if (!keys.emplace(identity, std::move(key)).second)
+        {
+            throw Exception("Pre-shared key file " + pskFileName.string() + ", line " +
+                            std::to_string(lineNumber) + ": identity '" + identity + "' appears twice");
+        }
+    }
+
+    if (keys.empty())
+    {
+        throw Exception("Pre-shared key file " + pskFileName.string() + " holds no keys");
+    }
+
+    return keys;
+}
+
 String SSLKeys::ident() const
 {
     const scoped_lock lock(m_mutex);
@@ -141,6 +252,22 @@ String SSLKeys::ident() const
            << m_pskFileName << "~"
            << m_verifyMode << "~"
            << m_verifyDepth;
+
+    // The identifiers, not the keys: what the cache has to tell apart is one set of keys from
+    // another, and a hash is enough for that. Two objects holding the same set agree, so a reload
+    // that changed nothing reuses the context it already built.
+    if (!m_pskIdentities.empty())
+    {
+        uint64_t hash = 1469598103934665603ULL;
+        for (const auto& [identity, key]: m_pskIdentities)
+        {
+            for (const auto c: identity + ":" + key + ";")
+            {
+                hash = (hash ^ static_cast<uint8_t>(c)) * 1099511628211ULL;
+            }
+        }
+        buffer << "~psk:" << m_pskIdentities.size() << ":" << hash;
+    }
     return buffer.str();
 }
 

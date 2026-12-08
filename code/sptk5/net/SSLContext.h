@@ -109,6 +109,10 @@ private:
      */
     void loadPskFile(const std::filesystem::path& pskFileName);
 
+    /// Hands a set of keys to the context: what both the file reader and a caller with keys in
+    /// memory end up doing. Takes ownership, and says what to name in a refusal.
+    void installPskKeys(std::unique_ptr<std::map<std::string, std::string>> keys, const std::string& source);
+
     /**
      * @brief OpenSSL's server-side PSK callback.
      */

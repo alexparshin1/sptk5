@@ -456,9 +456,10 @@ void FastTCPServer::setSSLKeys(shared_ptr<SSLKeys> sslKeys)
     {
         throw Exception("Can't find certificate file: " + sslKeys->certificateFileName().string());
     }
-    if (sslKeys && sslKeys->certificateFileName().empty() && sslKeys->pskFileName().empty())
+    if (sslKeys && sslKeys->certificateFileName().empty() && sslKeys->pskFileName().empty() &&
+        !sslKeys->hasPskIdentities())
     {
-        throw Exception("SSL keys name neither a certificate nor a pre-shared key file");
+        throw Exception("SSL keys name neither a certificate nor a pre-shared key");
     }
     if (sslKeys)
     {

@@ -306,6 +306,72 @@ TEST(SSLContextTests,pskFileWithACipherListThatExcludesPskThrows)
     EXPECT_THROW(context.loadKeys(keys), Exception);
 }
 
+TEST(SSLContextTests, pskPositivesCanBeSuppliedInMemory)
+{
+    // No file on this path at all: the caller already has the keys, which is what a device table in
+    // a database leaves it with. OpenSSL never saw either.
+    SSLKeys keys("", "", "", "", 0, 0, "");
+    keys.setPskIdentities({{pskIdentity, std::string {0x00, 0x11, 0x22, 0x33}}});
+    ASSERT_TRUE(keys.hasPskIdentities());
+
+    SSLContext context(pskCipherList, true);
+    ASSERT_NO_THROW(context.loadKeys(keys));
+
+    SSL* server = SSL_new(context.handle());
+    ASSERT_NE(nullptr, server);
+
+    SSL_CTX* clientContext = SSL_CTX_new(TLS_method());
+    ASSERT_NE(nullptr, clientContext);
+    ASSERT_EQ(1, SSL_CTX_set_cipher_list(clientContext, pskCipherList));
+    SSL* client = SSL_new(clientContext);
+    ASSERT_NE(nullptr, client);
+
+    BIO* serverBio = nullptr;
+    BIO* clientBio = nullptr;
+    ASSERT_EQ(1, BIO_new_bio_pair(&serverBio, 0, &clientBio, 0));
+    SSL_set_bio(server, serverBio, serverBio);
+    SSL_set_bio(client, clientBio, clientBio);
+
+    SSL_set_psk_client_callback(client,
+        [](SSL*, const char*, char* identity, unsigned int maxIdentityLength, unsigned char* psk,
+           unsigned int maxPskLength) -> unsigned int
+        {
+            format_to_n(identity, maxIdentityLength, "{}", pskIdentity);
+            identity[maxIdentityLength - 1] = '\0';
+            const unsigned char key[] = {0x00, 0x11, 0x22, 0x33};
+            if (maxPskLength < sizeof key)
+            {
+                return 0;
+            }
+            memcpy(psk, key, sizeof key);
+            return sizeof key;
+        });
+
+    ASSERT_TRUE(handshakeOverBios(server, client)) << "the in-memory key did not complete a handshake";
+    const char* identity = SSL_get_psk_identity(server);
+    ASSERT_NE(nullptr, identity);
+    EXPECT_STREQ(pskIdentity, identity);
+
+    SSL_free(server);
+    SSL_free(client);
+    SSL_CTX_free(clientContext);
+}
+
+TEST(SSLContextTests, pskIdentAreDistinctForDifferentKeySets)
+{
+    // The context cache tells sets apart by ident(); two different key sets must not share one.
+    SSLKeys first("", "", "", "", 0, 0, "");
+    first.setPskIdentities({{"one", "aabb"}});
+    SSLKeys second("", "", "", "", 0, 0, "");
+    second.setPskIdentities({{"one", "ccdd"}});
+
+    EXPECT_NE(first.ident(), second.ident());
+
+    SSLKeys same("", "", "", "", 0, 0, "");
+    same.setPskIdentities({{"one", "aabb"}});
+    EXPECT_EQ(first.ident(), same.ident()) << "the same set must reuse the context already built";
+}
+
 TEST(SSLContextTests,pskWorksAlongsideACertificate)
 {
     const auto    keyFile = TestData::SslKeysDirectory() / "test.key";

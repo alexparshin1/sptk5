@@ -227,90 +227,22 @@ unsigned int SSLContext::pskServerCallback(SSL* ssl, const char* identity, unsig
 
 void SSLContext::loadPskFile(const filesystem::path& pskFileName)
 {
-    ifstream file(pskFileName);
-    if (!file)
-    {
-        throw Exception("Can't read the pre-shared key file " + pskFileName.string());
-    }
+    // The format and its errors belong to SSLKeys: a caller that has to merge a file with keys from
+    // somewhere else reads it through the same function.
+    installPskKeys(make_unique<PskKeys>(SSLKeys::readPskIdentities(pskFileName)), pskFileName.string());
+}
 
-    auto keys = make_unique<PskKeys>();
-
-    string line;
-    size_t lineNumber = 0;
-    while (getline(file, line))
-    {
-        ++lineNumber;
-
-        // The file is "identity:hex-key" per line, as Mosquitto's psk_file is, so an installation
-        // moving from Mosquitto keeps the file it already has. Comments and blank lines are allowed.
-        if (const auto start = line.find_first_not_of(" \t\r"); start == string::npos)
-        {
-            continue;
-        }
-        else
-        {
-            line.erase(0, start);
-        }
-        if (line.front() == '#')
-        {
-            continue;
-        }
-
-        const auto separator = line.find(':');
-        if (separator == string::npos || separator == 0 || separator + 1 >= line.size())
-        {
-            throw Exception("Pre-shared key file " + pskFileName.string() + ", line " + to_string(lineNumber) +
-                            ": expected identity:hex-key");
-        }
-
-        const string identity = line.substr(0, separator);
-        string       hexKey = line.substr(separator + 1);
-        while (!hexKey.empty() && isspace(static_cast<unsigned char>(hexKey.back())))
-        {
-            hexKey.pop_back();
-        }
-
-        if (hexKey.empty() || hexKey.size() % 2 != 0)
-        {
-            throw Exception("Pre-shared key file " + pskFileName.string() + ", line " + to_string(lineNumber) +
-                            ": the key must be an even number of hexadecimal digits");
-        }
-
-        string key;
-        key.reserve(hexKey.size() / 2);
-        for (size_t i = 0; i < hexKey.size(); i += 2)
-        {
-            const auto high = hexDigit(hexKey[i]);
-            const auto low = hexDigit(hexKey[i + 1]);
-            if (high < 0 || low < 0)
-            {
-                throw Exception("Pre-shared key file " + pskFileName.string() + ", line " + to_string(lineNumber) +
-                                ": the key is not hexadecimal");
-            }
-            key.push_back(static_cast<char>((high << 4) | low));
-        }
-
-        if (!keys->emplace(identity, std::move(key)).second)
-        {
-            throw Exception("Pre-shared key file " + pskFileName.string() + ", line " + to_string(lineNumber) +
-                            ": identity '" + identity + "' appears twice");
-        }
-    }
-
-    if (keys->empty())
-    {
-        throw Exception("Pre-shared key file " + pskFileName.string() + " holds no keys");
-    }
-
+void SSLContext::installPskKeys(std::unique_ptr<PskKeys> keys, const std::string& source)
+{
     SSL_CTX_set_ex_data(m_ctx.get(), pskKeysIndex(), keys.release());
     SSL_CTX_set_psk_server_callback(m_ctx.get(), pskServerCallback);
 
     // A PSK handshake needs a PSK suite to land on, and the caller's cipher list decides whether one
-    // is offered. Said here rather than left to fail on the first client: a listener that names a
-    // key file and answers nobody looks like a firewall problem from the outside.
+    // is offered. Said here rather than left to fail on the first client: a listener that names its
+    // keys and answers nobody looks like a firewall problem from the outside.
     if (pskCipherCount(m_ctx.get()) == 0)
     {
-        throw Exception("Pre-shared keys are configured in " + pskFileName.string() +
+        throw Exception("Pre-shared keys are configured in " + source +
                         ", but the cipher list allows no PSK cipher suite");
     }
 }
@@ -358,9 +290,9 @@ void SSLContext::loadKeys(const SSLKeys& keys)
         SSL_CTX_set_verify(m_ctx.get(), keys.verifyMode(), nullptr);
         SSL_CTX_set_verify_depth(m_ctx.get(), keys.verifyDepth());
     }
-    else if (keys.pskFileName().empty())
+    else if (keys.pskFileName().empty() && !keys.hasPskIdentities())
     {
-        throw Exception("Can't load SSL keys: neither a certificate nor a pre-shared key file is configured");
+        throw Exception("Can't load SSL keys: neither a certificate nor a pre-shared key is configured");
     }
     else
     {
@@ -371,7 +303,13 @@ void SSLContext::loadKeys(const SSLKeys& keys)
         SSL_CTX_set_max_proto_version(m_ctx.get(), TLS1_2_VERSION);
     }
 
-    if (!keys.pskFileName().empty())
+    // Keys the caller already holds are used as they are; only a caller that has a file to read
+    // gets one read. OpenSSL never saw either - it asks the callback for bytes.
+    if (keys.hasPskIdentities())
+    {
+        installPskKeys(make_unique<PskKeys>(keys.pskIdentities()), "the configuration");
+    }
+    else if (!keys.pskFileName().empty())
     {
         loadPskFile(keys.pskFileName());
     }

@@ -131,7 +131,8 @@ SharedSSLContext CachedSSLContext::get(const SSLKeys& keys, const String& cipher
 
     auto context = make_shared<SSLContext>(cipherList, tlsOnly);
 
-    if (!keys.privateKeyFileName().empty() || !keys.certificateFileName().empty() || !keys.pskFileName().empty())
+    if (!keys.privateKeyFileName().empty() || !keys.certificateFileName().empty() ||
+        !keys.pskFileName().empty() || keys.hasPskIdentities())
     {
         context->loadKeys(keys);
     }

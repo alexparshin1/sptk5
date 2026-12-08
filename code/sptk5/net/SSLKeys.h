@@ -40,6 +40,7 @@
 #include <sptk5/String.h>
 #include <sptk5/sptk.h>
 
+#include <map>
 #include <mutex>
 #include <shared_mutex>
 
@@ -128,6 +129,41 @@ public:
     [[nodiscard]] std::filesystem::path pskFileName() const;
 
     /**
+     * @brief Sets the pre-shared keys held in memory, as identity to raw key.
+     *
+     * OpenSSL takes pre-shared keys from a callback and has no file format of its own, so a caller
+     * that has the keys already - read from a database, say - has no reason to write them to disk
+     * first. When a set is present it is what the context answers handshakes with, and the file
+     * above is not read.
+     *
+     * @param identities        Identity to key bytes.
+     */
+    void setPskIdentities(std::map<std::string, std::string> identities);
+
+    /**
+     * @return the pre-shared keys held in memory; empty when there are none.
+     */
+    [[nodiscard]] std::map<std::string, std::string> pskIdentities() const;
+
+    /**
+     * @return true when a set of pre-shared keys is held in memory.
+     */
+    [[nodiscard]] bool hasPskIdentities() const;
+
+    /**
+     * @brief Reads a pre-shared key file into a set of identity to key.
+     *
+     * "identity:hex-key" per line, blank lines and '#' comments allowed - the shape Mosquitto's
+     * psk_file has. Exposed because a caller may have to merge the file's keys with keys from
+     * somewhere else before handing the result to setPskIdentities().
+     *
+     * @param pskFileName       File to read.
+     * @return identity to raw key.
+     * @throws Exception        When the file cannot be read or a line is malformed.
+     */
+    [[nodiscard]] static std::map<std::string, std::string> readPskIdentities(const std::filesystem::path& pskFileName);
+
+    /**
      * @brief Set the file of pre-shared keys.
      * @param pskFileName       Identity/key file, "identity:hex-key" per line.
      */
@@ -156,6 +192,7 @@ private:
     String                m_password;            ///< Private key password.
     std::filesystem::path m_caFileName;          ///< Certificate authority file name.
     std::filesystem::path m_pskFileName;         ///< Pre-shared keys file name.
+    std::map<std::string, std::string> m_pskIdentities; ///< Pre-shared keys held in memory, if any.
     int                   m_verifyMode {0};      ///< Verify mode.
     int                   m_verifyDepth {0};     ///< Verify depth.
 
