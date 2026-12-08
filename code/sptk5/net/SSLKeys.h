@@ -73,9 +73,11 @@ public:
      * @param caFileName            Optional CA (root certificate) file name.
      * @param verifyMode            Ether SSL_VERIFY_NONE (default), or SSL_VERIFY_PEER, for server can be ored with SSL_VERIFY_FAIL_IF_NO_PEER_CERT and/or SSL_VERIFY_CLIENT_ONCE.
      * @param verifyDepth           Connection verify depth.
+     * @param pskFileName           Optional file of pre-shared keys, "identity:hex-key" per line.
      */
     SSLKeys(std::filesystem::path privateKeyFileName, std::filesystem::path certificateFileName, String password = "",
-            std::filesystem::path caFileName = "", int verifyMode = 0, int verifyDepth = 0);
+            std::filesystem::path caFileName = "", int verifyMode = 0, int verifyDepth = 0,
+            std::filesystem::path pskFileName = "");
 
     /**
      * @brief Copy constructor.
@@ -121,6 +123,17 @@ public:
     [[nodiscard]] std::filesystem::path caFileName() const;
 
     /**
+     * @return file of pre-shared keys, "identity:hex-key" per line; empty when PSK is not offered.
+     */
+    [[nodiscard]] std::filesystem::path pskFileName() const;
+
+    /**
+     * @brief Set the file of pre-shared keys.
+     * @param pskFileName       Identity/key file, "identity:hex-key" per line.
+     */
+    void setPskFileName(std::filesystem::path pskFileName);
+
+    /**
      * @return verify mode.
      */
     [[nodiscard]] int verifyMode() const;
@@ -142,6 +155,7 @@ private:
     std::filesystem::path m_certificateFileName; ///< Certificate file name.
     String                m_password;            ///< Private key password.
     std::filesystem::path m_caFileName;          ///< Certificate authority file name.
+    std::filesystem::path m_pskFileName;         ///< Pre-shared keys file name.
     int                   m_verifyMode {0};      ///< Verify mode.
     int                   m_verifyDepth {0};     ///< Verify depth.
 

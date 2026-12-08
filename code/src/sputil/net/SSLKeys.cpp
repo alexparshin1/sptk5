@@ -44,11 +44,12 @@ using namespace sptk;
 
 SSLKeys::SSLKeys(filesystem::path privateKeyFileName, filesystem::path certificateFileName,
                  String password, filesystem::path caFileName, const int verifyMode,
-                 const int verifyDepth)
+                 const int verifyDepth, filesystem::path pskFileName)
     : m_privateKeyFileName(std::move(privateKeyFileName))
     , m_certificateFileName(std::move(certificateFileName))
     , m_password(std::move(password))
     , m_caFileName(std::move(caFileName))
+    , m_pskFileName(std::move(pskFileName))
     , m_verifyMode(verifyMode)
     , m_verifyDepth(verifyDepth)
 {
@@ -77,6 +78,7 @@ void SSLKeys::assign(const SSLKeys& other)
     m_certificateFileName = other.m_certificateFileName;
     m_password = other.m_password;
     m_caFileName = other.m_caFileName;
+    m_pskFileName = other.m_pskFileName;
     m_verifyMode = other.m_verifyMode;
     m_verifyDepth = other.m_verifyDepth;
 }
@@ -105,6 +107,18 @@ filesystem::path SSLKeys::caFileName() const
     return m_caFileName;
 }
 
+filesystem::path SSLKeys::pskFileName() const
+{
+    const scoped_lock lock(m_mutex);
+    return m_pskFileName;
+}
+
+void SSLKeys::setPskFileName(filesystem::path pskFileName)
+{
+    const scoped_lock lock(m_mutex);
+    m_pskFileName = std::move(pskFileName);
+}
+
 int SSLKeys::verifyMode() const
 {
     const scoped_lock lock(m_mutex);
@@ -124,6 +138,7 @@ String SSLKeys::ident() const
     buffer << m_privateKeyFileName << "~"
            << m_certificateFileName << "~"
            << m_caFileName << "~"
+           << m_pskFileName << "~"
            << m_verifyMode << "~"
            << m_verifyDepth;
     return buffer.str();

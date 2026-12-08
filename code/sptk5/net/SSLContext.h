@@ -40,7 +40,9 @@
 #include <sptk5/sptk.h>
 
 #include <memory>
+#include <map>
 #include <mutex>
+#include <string>
 #include <openssl/ssl.h>
 #include <sptk5/String.h>
 #include <sptk5/net/SSLKeys.h>
@@ -89,10 +91,28 @@ public:
     [[nodiscard]] SSL_CTX* handle() const;
 
 private:
+    /// Pre-shared keys the server answers with, by the identity the client presents.
+    using PskKeys = std::map<std::string, std::string>;
+
     mutable std::mutex       m_mutex;                     ///< Mutex that protects internal data.
     std::shared_ptr<SSL_CTX> m_ctx;                       ///< SSL connection context.
     String                   m_password;                  ///< Password for auto-answer in the callback function.
     static int               s_server_session_id_context; ///< Server session ID.
+
+    /**
+     * @brief Reads an "identity:hex-key" file and installs it as the context's PSK answer set.
+     *
+     * The set is owned by the context through OpenSSL's ex_data, so it lives exactly as long as the
+     * context does and the callback needs no lock: it is filled once, here, and only read after.
+     *
+     * @param pskFileName       File to read.
+     */
+    void loadPskFile(const std::filesystem::path& pskFileName);
+
+    /**
+     * @brief OpenSSL's server-side PSK callback.
+     */
+    static unsigned int pskServerCallback(SSL* ssl, const char* identity, unsigned char* psk, unsigned int maxPskLength);
 
     /**
      * @brief Password auto-reply callback function.

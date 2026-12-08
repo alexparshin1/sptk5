@@ -70,7 +70,12 @@ public:
      * @param tlsOnly           The TLS only mode.
      */
     /// The ciphers a socket uses when it is given none.
-    static constexpr const char* DefaultCipherList = "HIGH:!aNULL:!kRSA:!PSK:!SRP:!MD5:!RC4";
+    ///
+    /// PSK suites are not excluded here: whether a pre-shared key handshake is possible is decided
+    /// by the context, which needs a key file to answer one. A context without one refuses the
+    /// handshake, so listing the suites costs nothing while excluding them made a configured PSK
+    /// file unusable from the default path.
+    static constexpr const char* DefaultCipherList = "HIGH:PSK:!aNULL:!kRSA:!SRP:!MD5:!RC4";
 
     explicit SSLSocket(String cipherList = DefaultCipherList, bool tlsOnly = false);
 
@@ -112,6 +117,14 @@ public:
      * No OpenSSL objects escape the socket lock.
      */
     [[nodiscard]] String peerCertificateChainPem() const;
+
+    /**
+     * @brief The identity a client proved with a pre-shared key, or empty.
+     *
+     * Read after the handshake. Only a PSK connection has one: a client that proved itself with a
+     * certificate answers empty, and so does a socket that has not completed its handshake.
+     */
+    [[nodiscard]] String pskIdentity() const;
 
 protected:
     /**

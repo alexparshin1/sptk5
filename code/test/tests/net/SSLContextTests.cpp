@@ -113,4 +113,224 @@ TEST(SSLContextTests,loadKeysMissingKeyThrows)
     EXPECT_THROW(ctx.loadKeys(keys), Exception);
 }
 
+namespace {
+
+/// A pre-shared key file in the Mosquitto shape: one "identity:hex-key" per line.
+class PskFile
+{
+public:
+    explicit PskFile(const String& contents)
+    {
+        static atomic_uint counter {0};
+        m_path = filesystem::temp_directory_path() /
+                 ("sptk_psk_" + to_string(getpid()) + "_" + to_string(++counter) + ".conf");
+        ofstream file(m_path);
+        file << contents.c_str();
+    }
+
+    ~PskFile()
+    {
+        error_code error;
+        filesystem::remove(m_path, error);
+    }
+
+    [[nodiscard]] const filesystem::path& path() const { return m_path; }
+
+private:
+    filesystem::path m_path;
+};
+
+constexpr auto pskCipherList = "PSK:HIGH:!aNULL:!kRSA:!SRP:!MD5:!RC4";
+constexpr auto pskIdentity = "sensor-01";
+// 32 bytes, the usual size for a pre-shared key.
+constexpr auto pskKeyHex = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff";
+
+/// How many suites in a context work with a pre-shared key.
+int pskCipherCountForTest(SSL_CTX* context)
+{
+    int count = 0;
+    auto* ciphers = SSL_CTX_get_ciphers(context);
+    for (int i = 0; i < sk_SSL_CIPHER_num(ciphers); ++i)
+    {
+        if (SSL_CIPHER_get_kx_nid(sk_SSL_CIPHER_value(ciphers, i)) == NID_kx_psk)
+        {
+            ++count;
+        }
+    }
+    return count;
+}
+
+/**
+ * @brief Runs a handshake between two memory BIOs, one side server and one client.
+ *
+ * A BIO pair needs no socket and no thread: each SSL object writes where the other reads. The loop
+ * is what either side does on a socket, WANT_READ included.
+ *
+ * @return true when both sides completed the handshake.
+ */
+bool handshakeOverBios(SSL* server, SSL* client)
+{
+    SSL_set_accept_state(server);
+    SSL_set_connect_state(client);
+
+    for (int step = 0; step < 100; ++step)
+    {
+        const auto accepted = SSL_do_handshake(server);
+        const auto connected = SSL_do_handshake(client);
+        if (accepted == 1 && connected == 1)
+        {
+            return true;
+        }
+
+        const auto serverError = SSL_get_error(server, accepted);
+        const auto clientError = SSL_get_error(client, connected);
+        const auto waiting = [](const int error)
+        {
+            return error == SSL_ERROR_WANT_READ || error == SSL_ERROR_WANT_WRITE;
+        };
+        if (accepted != 1 && !waiting(serverError))
+        {
+            return false;
+        }
+        if (connected != 1 && !waiting(clientError))
+        {
+            return false;
+        }
+    }
+    return false;
+}
+
+/// Client-side PSK callback answering with a fixed identity and key.
+unsigned int clientPskCallback(SSL* /*ssl*/, const char* /*hint*/, char* identity, unsigned int maxIdentityLength,
+                               unsigned char* psk, unsigned int maxPskLength)
+{
+    format_to_n(identity, maxIdentityLength, "{}", pskIdentity);
+    identity[maxIdentityLength - 1] = '\0';
+
+    const string hexKey(pskKeyHex);
+    string       key;
+    key.reserve(hexKey.size() / 2);
+    for (size_t i = 0; i < hexKey.size(); i += 2)
+    {
+        key.push_back(static_cast<char>(stoi(hexKey.substr(i, 2), nullptr, 16)));
+    }
+    if (key.size() > maxPskLength)
+    {
+        return 0;
+    }
+    memcpy(psk, key.data(), key.size());
+    return static_cast<unsigned int>(key.size());
+}
+
+} // namespace
+
+TEST(SSLContextTests,pskHandshakeAcceptsAConfiguredIdentity)
+{
+    const PskFile pskFile(String(pskIdentity) + ":" + pskKeyHex + "\n");
+    const SSLKeys keys("", "", "", "", 0, 0, pskFile.path());
+
+    SSLContext context(pskCipherList, true);
+    ASSERT_NO_THROW(context.loadKeys(keys));
+
+    SSL* server = SSL_new(context.handle());
+    ASSERT_NE(nullptr, server);
+
+    SSL_CTX* clientContext = SSL_CTX_new(TLS_method());
+    ASSERT_NE(nullptr, clientContext);
+    ASSERT_EQ(1, SSL_CTX_set_cipher_list(clientContext, pskCipherList)) << "client cipher list";
+    SSL* client = SSL_new(clientContext);
+    ASSERT_NE(nullptr, client);
+
+    BIO* serverBio = nullptr;
+    BIO* clientBio = nullptr;
+    ASSERT_EQ(1, BIO_new_bio_pair(&serverBio, 0, &clientBio, 0));
+    SSL_set_bio(server, serverBio, serverBio);
+    SSL_set_bio(client, clientBio, clientBio);
+
+    SSL_set_psk_client_callback(client, clientPskCallback);
+    ASSERT_TRUE(handshakeOverBios(server, client)) << "the pre-shared key handshake did not complete";
+
+    // The server can tell which identity it let in: that is what XMQ turns into a username.
+    const char* identity = SSL_get_psk_identity(server);
+    ASSERT_NE(nullptr, identity);
+    EXPECT_STREQ(pskIdentity, identity);
+
+    SSL_free(server);
+    SSL_free(client);
+    SSL_CTX_free(clientContext);
+}
+
+TEST(SSLContextTests,pskFileWithAnOddKeyLengthThrows)
+{
+    const PskFile pskFile("identity:abc\n");
+    const SSLKeys keys("", "", "", "", 0, 0, pskFile.path());
+
+    SSLContext context(pskCipherList, true);
+    EXPECT_THROW(context.loadKeys(keys), Exception);
+}
+
+TEST(SSLContextTests,pskFileWithNonHexadecimalKeyThrows)
+{
+    const PskFile pskFile("identity:zz\n");
+    const SSLKeys keys("", "", "", "", 0, 0, pskFile.path());
+
+    SSLContext context(pskCipherList, true);
+    EXPECT_THROW(context.loadKeys(keys), Exception);
+}
+
+TEST(SSLContextTests,pskFileWithARepeatedIdentityThrows)
+{
+    const PskFile pskFile("one:aabb\none:ccdd\n");
+    const SSLKeys keys("", "", "", "", 0, 0, pskFile.path());
+
+    SSLContext context(pskCipherList, true);
+    EXPECT_THROW(context.loadKeys(keys), Exception);
+}
+
+TEST(SSLContextTests,pskFileWithoutAnyKeyThrows)
+{
+    const PskFile pskFile("# only a comment\n\n");
+    const SSLKeys keys("", "", "", "", 0, 0, pskFile.path());
+
+    SSLContext context(pskCipherList, true);
+    EXPECT_THROW(context.loadKeys(keys), Exception);
+}
+
+TEST(SSLContextTests,pskFileWithACipherListThatExcludesPskThrows)
+{
+    const PskFile pskFile("identity:0011\n");
+    const SSLKeys keys("", "", "", "", 0, 0, pskFile.path());
+
+    // The list XMQ used before PSK existed: it would take the file and then answer no client.
+    SSLContext context("HIGH:!aNULL:!kRSA:!PSK:!SRP:!MD5:!RC4", true);
+    EXPECT_THROW(context.loadKeys(keys), Exception);
+}
+
+TEST(SSLContextTests,pskWorksAlongsideACertificate)
+{
+    const auto    keyFile = TestData::SslKeysDirectory() / "test.key";
+    const auto    certFile = TestData::SslKeysDirectory() / "test.cert";
+    const PskFile pskFile("identity:aabb\n");
+
+    if (!filesystem::exists(keyFile) || !filesystem::exists(certFile))
+    {
+        GTEST_SKIP() << "Test key/certificate files are missing in the test data directory.";
+    }
+
+    // A listener that serves certificate clients and PSK clients together: one key set, both
+    // credentials. Loading must accept it; which suites are used is the client's choice.
+    const SSLKeys keys(keyFile, certFile, "", "", 0, 0, pskFile.path());
+    SSLContext    context(pskCipherList, true);
+    EXPECT_NO_THROW(context.loadKeys(keys));
+    EXPECT_GT(pskCipherCountForTest(context.handle()), 0);
+}
+
+TEST(SSLContextTests,keysWithNeitherACertificateNorPskThrow)
+{
+    const SSLKeys keys("", "", "", "", 0, 0, "");
+
+    SSLContext context(pskCipherList, true);
+    EXPECT_THROW(context.loadKeys(keys), Exception);
+}
+
 } // namespace sptk_test

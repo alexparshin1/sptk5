@@ -449,9 +449,16 @@ vector<Host> FastTCPServer::listenerHosts() const
 void FastTCPServer::setSSLKeys(shared_ptr<SSLKeys> sslKeys)
 {
     const scoped_lock lock(m_mutex);
-    if (sslKeys && !filesystem::exists(sslKeys->certificateFileName()))
+    // A certificate is required of a listener whose clients prove themselves with one; a listener
+    // that admits pre-shared key clients only has no certificate to name, and no file to find.
+    if (sslKeys && !sslKeys->certificateFileName().empty() &&
+        !filesystem::exists(sslKeys->certificateFileName()))
     {
         throw Exception("Can't find certificate file: " + sslKeys->certificateFileName().string());
+    }
+    if (sslKeys && sslKeys->certificateFileName().empty() && sslKeys->pskFileName().empty())
+    {
+        throw Exception("SSL keys name neither a certificate nor a pre-shared key file");
     }
     if (sslKeys)
     {

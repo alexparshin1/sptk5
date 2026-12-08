@@ -84,9 +84,12 @@ String fileStamp(const filesystem::path& file)
 
 String CachedSSLContext::stampOf(const SSLKeys& keys)
 {
+    // The pre-shared key file is part of the stamp: an identity added or a key changed there has to
+    // reach a context that is already built, the same way an edited certificate does.
     return fileStamp(keys.privateKeyFileName()) + "~" +
            fileStamp(keys.certificateFileName()) + "~" +
-           fileStamp(keys.caFileName());
+           fileStamp(keys.caFileName()) + "~" +
+           fileStamp(keys.pskFileName());
 }
 
 SharedSSLContext CachedSSLContext::get(const SSLKeys& keys, const String& cipherList, bool tlsOnly)
@@ -128,7 +131,7 @@ SharedSSLContext CachedSSLContext::get(const SSLKeys& keys, const String& cipher
 
     auto context = make_shared<SSLContext>(cipherList, tlsOnly);
 
-    if (!keys.privateKeyFileName().empty() || !keys.certificateFileName().empty())
+    if (!keys.privateKeyFileName().empty() || !keys.certificateFileName().empty() || !keys.pskFileName().empty())
     {
         context->loadKeys(keys);
     }

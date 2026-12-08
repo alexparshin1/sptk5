@@ -52,6 +52,20 @@ using namespace std;
 using namespace sptk;
 using namespace chrono;
 
+String SSLSocket::pskIdentity() const
+{
+    const lock_guard lock(m_mutex);
+    if (!m_ssl)
+    {
+        return {};
+    }
+
+    // Present only when the handshake was a pre-shared key one: a certificate client has no
+    // identity to give, and an empty answer is how that is reported.
+    const char* identity = SSL_get_psk_identity(m_ssl);
+    return identity ? String(identity) : String();
+}
+
 String SSLSocket::peerCertificateChainPem() const
 {
     const lock_guard lock(m_mutex);
