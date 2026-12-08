@@ -1,5 +1,12 @@
 # Next synchronized SPTK / XMQ release
 
+## Bulk inserts read the rows a RETURNING statement produces
+
+- `BulkQuery` appends `RETURNING` whenever it is given the auto-increment column name, and only read that result set when the caller asked for the ids. Without ids it ran the statement through `exec()`, which stops at the first row: PostgreSQL executes these statements in single-row mode, so the rest of the rows and the command completion stayed pending on the connection, and every later insert on that connection inserted nothing while raising nothing. SQLite surfaced the same state as a failed commit - "cannot commit transaction - SQL statements in progress" - and lost the same batches.
+- The rows are now always read to the end, and collected only when the caller asked for them.
+- Found by XMQ's persistence measurement tool, which reported batches as written while the table grew by one and then stopped.
+- Test: four batches of three rows through one `BulkQuery` that names the key column and does not request the ids, twelve rows expected. On SQLite it fails with a locked table before the change and passes after; the SQLite suite runs 10 of 10.
+
 ## PROXY protocol support for TCP servers
 
 - Add `ProxyProtocol` and `ProxyHeader`: parse and read the PROXY protocol v1 and v2 headers a proxy prepends to a connection, so a server behind one learns the client's real address, port and, for v2, the TLS common name and version. The header is untrusted input and is validated as such: truncated or oversized headers, an unknown command or family, a malformed or non-UTF-8 SSL field, and a header of a version the caller did not ask for are refused.
