@@ -44,6 +44,7 @@
 #include <sptk5/net/SocketVirtualMethods.h>
 
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <mutex>
 #include <shared_mutex>
@@ -443,6 +444,21 @@ public:
         const std::unique_lock lock(m_mutex);
         return readyToReadUnlocked(timeout);
     }
+
+    /**
+     * @brief Reads data from the socket without removing it from the stream.
+     *
+     * The bytes stay in the socket's receive queue: the next read() sees them. This is what a
+     * protocol that sits in front of another (PROXY in front of MQTT or TLS) needs - it must
+     * know how much of the stream is its own without stealing the first bytes of what follows.
+     * @param buffer            The memory buffer.
+     * @param size              The number of bytes to read.
+     * @param timeout           How long to wait for the bytes; 0 waits forever.
+     * @returns                 The number of bytes read, 0 if the peer closed the connection,
+     *                          or throws on a timeout or a connection error.
+     */
+    [[nodiscard]] size_t peek(uint8_t* buffer, const size_t size,
+                              const std::chrono::milliseconds& timeout);
 
     /**
      * @brief Reports true if the socket is ready for writing to it.

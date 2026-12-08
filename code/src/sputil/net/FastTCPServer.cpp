@@ -511,9 +511,12 @@ STCPSocket FastTCPServer::createConnectionSocket(const ServerConnection::Type co
 }
 
 void FastTCPServer::acceptIncoming(const ServerConnection::Type connectionType, const SocketType connectionFD,
-                                   const sockaddr_in& peer, const Host& listenerHost)
+                                   sockaddr_in peer, const Host& listenerHost)
 {
-    if (!allowConnection(&peer, listenerHost))
+    // peer is this function's own copy: an override of allowConnection() that reads a PROXY
+    // protocol header rewrites it, and what it writes is what every step below - the pending
+    // queue, the connection object, its log lines - carries from here on.
+    if (!allowConnection(&peer, listenerHost, connectionFD))
     {
         closeSocketHandle(connectionFD);
         return;

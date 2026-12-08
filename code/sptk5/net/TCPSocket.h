@@ -152,6 +152,14 @@ protected:
     [[nodiscard]] size_t readUnlocked(uint8_t* buffer, size_t size, sockaddr* from) override;
 
     /**
+     * @brief Reads data from the socket without removing it from the stream.
+     * @param buffer            The memory buffer.
+     * @param size              The number of bytes to read.
+     * @returns                 The number of bytes read.
+     */
+    [[nodiscard]] size_t peekUnlocked(uint8_t* buffer, size_t size) override;
+
+    /**
      * @brief Get proxy information.
      * @return.
      */

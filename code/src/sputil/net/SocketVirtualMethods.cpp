@@ -43,6 +43,7 @@
 #ifndef _WIN32
 #include <sys/ioctl.h>
 #include <sys/poll.h>
+#include <sys/socket.h>
 #endif
 
 #include <fcntl.h>
@@ -721,6 +722,28 @@ size_t SocketVirtualMethods::recvUnlocked(uint8_t* buffer, const size_t len)
         throwSocketError("Can't read from socket");
     }
     return static_cast<size_t>(result);
+}
+
+size_t SocketVirtualMethods::peekUnlocked(uint8_t* buffer, const size_t len)
+{
+#if defined(MSG_PEEK)
+    // A peek never removes bytes from the stream, so the caller can decide how much of it is
+    // its own protocol's before it consumes any. EAGAIN/EINTR retry through the same loop as
+    // recvUnlocked(): a peek is a readiness question dressed as a read.
+    const int result = recv(m_socketFd, bit_cast<char*>(buffer), static_cast<int32_t>(len), MSG_PEEK);
+    if (result == -1)
+    {
+        if (const auto error = getSocketError();
+            error == EAGAIN || error == EINTR)
+        {
+            return RECV_RETRY;
+        }
+        throwSocketError("Can't peek from socket");
+    }
+    return static_cast<size_t>(result);
+#else
+    throwSocketError("This platform does not support peeking from a socket");
+#endif
 }
 
 size_t SocketVirtualMethods::readUnlocked(uint8_t* buffer, const size_t size, sockaddr* from)

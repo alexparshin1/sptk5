@@ -79,6 +79,49 @@ Socket::~Socket()
     close();
 }
 
+size_t Socket::peek(uint8_t* buffer, const size_t size, const chrono::milliseconds& timeout)
+{
+    if (size == 0)
+    {
+        return 0;
+    }
+
+    // A timeout of 0 means "wait forever", as it does for the timeouts of open(). readyToRead()
+    // reads 0 as "do not wait", so the wait is spelled out as an infinite poll here.
+    const auto wait = timeout.count() > 0 ? timeout : chrono::milliseconds(-1);
+    const auto peekWhileReady = [&]
+    {
+        if (!activeUnlocked())
+        {
+            throw ConnectionException("Socket is not active");
+        }
+        for (;;)
+        {
+            if (!readyToReadUnlocked(wait))
+            {
+                throw TimeoutException("Can't peek from socket: timeout");
+            }
+            const auto peeked = peekUnlocked(buffer, size);
+            if (peeked != RECV_RETRY)
+            {
+                return peeked;
+            }
+        }
+    };
+
+    if (!fullDuplexIO())
+    {
+        const std::unique_lock lock(m_mutex);
+        return peekWhileReady();
+    }
+    // Locked exactly as read() is: shared on the state, so a close() or open() cannot pull the
+    // descriptor out from under the recv(), and exclusive on this direction, so this peek and a
+    // reader cannot interleave and see different parts of the stream.
+    const std::shared_lock stateLock(m_mutex);
+    const std::lock_guard directionLock(m_readMutex);
+    return peekWhileReady();
+}
+
 size_t Socket::read(Buffer& buffer, const size_t size, sockaddr* from)
 {
     // Allocate before locking - it touches the buffer, not the socket.

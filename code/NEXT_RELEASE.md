@@ -1,5 +1,13 @@
 # Next synchronized SPTK / XMQ release
 
+## PROXY protocol support for TCP servers
+
+- Add `ProxyProtocol` and `ProxyHeader`: parse and read the PROXY protocol v1 and v2 headers a proxy prepends to a connection, so a server behind one learns the client's real address, port and, for v2, the TLS common name and version. The header is untrusted input and is validated as such: truncated or oversized headers, an unknown command or family, a malformed or non-UTF-8 SSL field, and a header of a version the caller did not ask for are refused.
+- Add `Socket::peek()`, a non-destructive read, so a protocol stacked in front of another can decide how much of the stream is its own without consuming the application's first bytes.
+- `ProxyProtocol::read()` consumes exactly the header and leaves whatever the proxy pipelined after it in the stream; the wait for the header is bounded by one timeout for the whole header.
+- `FastTCPServer::allowConnection()` now receives the accepted socket and a mutable peer address. A server that reads a PROXY header there replaces the address in place, so its allow list, log lines and connection objects all see the client. The earlier two-argument form is still called, so existing overrides keep deciding.
+- Tests cover both wire formats, the length-field and TLV handling, a fragmented header, a header pipelined with application bytes, the timeout, and the address as an IPv4 allow list needs it.
+
 ## A WebSockets transport that a server can build on
 
 - Rewrite the frame codec. `WSWebSocketsMessage::encode()` wrote no length marker for payloads of 126 bytes or more, and wrote the 64-bit length in host byte order, so a server could send only frames under 126 bytes; `decode()` read lengths and payloads through unaligned casts, and had no bound to check them against. Both now follow RFC 6455, take the bytes received as an explicit limit, and report "not complete yet" rather than assuming a whole frame arrived.

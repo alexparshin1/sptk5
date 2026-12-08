@@ -257,10 +257,12 @@ public:
     }
 
     /**
-     * @brief Allow or deny an incoming connection.
-     * The peer parameter is the incoming connection address; listenerHost is the local
-     * host and port of the listener the connection arrived on, so that a per-listener
-     * policy (such as an IP allow list) can decide without another syscall.
+     * @brief Allow or deny an incoming connection, without the accepted socket.
+     *
+     * Kept for servers written against earlier SPTK releases: the three-argument form below calls
+     * it, so an override of this one still decides, and a server that has never heard of the
+     * PROXY protocol keeps working. New code overrides the three-argument form, which also
+     * receives the accepted socket and may replace the address.
      * @param peer              Incoming connection address.
      * @param listenerHost      Listener's own host and port.
      * @return true if the connection is allowed.
@@ -268,6 +270,31 @@ public:
     virtual bool allowConnection(const sockaddr_in* /*peer*/, const Host& /*listenerHost*/)
     {
         return true;
+    }
+
+    /**
+     * @brief Allow or deny an incoming connection.
+     * The peer parameter is the incoming connection address; listenerHost is the local
+     * host and port of the listener the connection arrived on, so that a per-listener
+     * policy (such as an IP allow list) can decide without another syscall.
+     *
+     * An override may replace *peer with the address a PROXY protocol header advertised. The
+     * replacement is the connection's address from then on: the policy in this same override
+     * judges it, and the log lines, the connection object and everything that reads the address
+     * later carry it. That is the only way the advertised address reaches a connection whose
+     * socket belongs to the proxy - a side table keyed by the socket handle would have to be
+     * invalidated on every path that closes a descriptor before the connection is built.
+     * @param peer              Incoming connection address; may be replaced by an override.
+     * @param listenerHost      Listener's own host and port.
+     * @param connectionSocket  The accepted socket, before anything is read from it. A server
+     *                          that expects a PROXY protocol header reads it here.
+     * @return true if the connection is allowed.
+     */
+    virtual bool allowConnection(sockaddr_in* peer, const Host& listenerHost,
+                                  const SocketType /*connectionSocket*/)
+    {
+        // No header is read here, so the address is the socket's own and is not replaced.
+        return allowConnection(static_cast<const sockaddr_in*>(peer), listenerHost);
     }
 
     /**
@@ -399,7 +426,7 @@ private:
     /**
      * @brief Accept an incoming connection (called by the listener thread).
      */
-    void acceptIncoming(ServerConnection::Type connectionType, SocketType connectionFD, const sockaddr_in& peer,
+    void acceptIncoming(ServerConnection::Type connectionType, SocketType connectionFD, sockaddr_in peer,
                         const Host& listenerHost);
 
     /**

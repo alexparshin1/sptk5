@@ -164,6 +164,11 @@ size_t TCPSocket::readUnlocked(uint8_t* destination, const size_t size, sockaddr
     }
 }
 
+size_t TCPSocket::peekUnlocked(uint8_t* buffer, const size_t size)
+{
+    return SocketVirtualMethods::peekUnlocked(buffer, size);
+}
+
 void TCPSocket::setProxy(shared_ptr<Proxy> proxy)
 {
     m_proxy = std::move(proxy);

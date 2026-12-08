@@ -343,6 +343,17 @@ protected:
     [[nodiscard]] virtual size_t recvUnlocked(uint8_t* buffer, size_t len);
 
     /**
+     * @brief Reads data without removing it from the stream.
+     *
+     * Implemented with MSG_PEEK on the platforms that have it; where they do not, it throws -
+     * a caller that needs peek must not get a silent destructive read instead.
+     * @param buffer            The memory buffer.
+     * @param size              The number of bytes to read.
+     * @returns                 The number of bytes read.
+     */
+    [[nodiscard]] virtual size_t peekUnlocked(uint8_t* buffer, size_t len);
+
+    /**
      * @brief Reads what is there and returns RECV_RETRY rather than waiting for more.
      *
      * recvUnlocked() is allowed to wait - the SSL one waits up to thirty seconds and then throws -
