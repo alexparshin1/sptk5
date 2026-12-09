@@ -103,7 +103,23 @@ void DatabaseTests::dropTable(const DatabaseConnection& databaseConnection, cons
 {
     try
     {
-        String dropTableSql("DROP TABLE " + tableName);
+        // IF EXISTS wherever the driver has it: a suite that runs twice against the same database
+        // must not fail on the table the run before it left behind. Oracle has no IF EXISTS in
+        // DROP TABLE before 23c, so it keeps the plain statement and the tolerant catch below.
+        String dropTableSql("DROP TABLE ");
+        switch (databaseConnection->connectionType())
+        {
+            using enum sptk::DatabaseConnectionType;
+            case ORACLE:
+            case ORACLE_OCI:
+                break;
+            default:
+                dropTableSql += "IF EXISTS ";
+                break;
+        }
+
+        dropTableSql += tableName;
+
         switch (databaseConnection->connectionType())
         {
             using enum sptk::DatabaseConnectionType;
@@ -693,20 +709,8 @@ void DatabaseTests::createTestTable(const DatabaseConnection& databaseConnection
     const String sql("CREATE TABLE gtest_temp_table(" + fields.join(", ") + ")");
 
     Query createTable(databaseConnection, sql, autoPrepare);
-    Query dropTable(databaseConnection, "DROP TABLE gtest_temp_table", autoPrepare);
 
-    try
-    {
-        dropTable.exec();
-    }
-    catch (const Exception& e)
-    {
-        const RegularExpression matchTableNotExists("not exist|unknown table", "i");
-        if (!matchTableNotExists.matches(e.what()))
-        {
-            CERR(e.what());
-        }
-    }
+    dropTable(databaseConnection, "gtest_temp_table");
 
     createTable.exec();
 }
