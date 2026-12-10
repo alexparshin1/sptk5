@@ -77,6 +77,24 @@ WSParserComplexType::WSParserComplexType(const xdoc::SNode& complexTypeElement, 
     , m_typeName(typeName.empty() ? complexTypeElement->attributes().get("type") : typeName)
     , m_element(complexTypeElement)
 {
+    // XSD forbids a 'type' attribute and an inline xsd:simpleType on the same element, and this
+    // parser reads the type name first: the restrictions written inline - a pattern, an
+    // enumeration - would be dropped without a word, and the generated class would accept values
+    // the schema says it rejects. Refusing the pair is the only honest answer; the schema has to
+    // say one thing.
+    const auto declaredType = complexTypeElement->attributes().get("type");
+    if (!declaredType.empty() &&
+        complexTypeElement->findFirst("xsd:simpleType", xdoc::SearchMode::ImmediateChild) != nullptr)
+    {
+        String elementName = complexTypeElement->attributes().get("name");
+        if (elementName.empty())
+        {
+            elementName = complexTypeElement->getQualifiedName();
+        }
+        throw Exception("Schema element '" + elementName + "' declares both type=\"" + declaredType +
+                        "\" and an inline xsd:simpleType; the inline restriction would be ignored.");
+    }
+
     xdoc::SNode simpleTypeElement = nullptr;
     if (!m_typeName.empty())
     {
@@ -534,8 +552,15 @@ String WSParserComplexType::addOptionalRestriction(std::ostream&               i
             }
             else
             {
+                // Only a value that is there is a value the restriction can judge. An absent
+                // optional element is not an empty string: without this guard a restriction on an
+                // optional field - an enumeration, a pattern - rejected every document that left
+                // the field out, and the schema had to spell "" as a legal value to compensate.
+                // A required field is still checked: it is null only when the caller failed to set
+                // it, and throwIfNull() reports that in the field's own words.
                 restrictionCheck =
-                    "    " + restrictionName + ".check(\"" + wsClassName(m_name) + "." + complexType->name() +
+                    "    if (!m_" + complexType->name() + ".isNull())\n"
+                    "        " + restrictionName + ".check(\"" + wsClassName(m_name) + "." + complexType->name() +
                     "\", m_" + complexType->name() + ".asString());";
             }
         }

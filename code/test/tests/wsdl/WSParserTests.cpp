@@ -336,4 +336,106 @@ TEST(WSParserTests,missingSchemaThrows)
     EXPECT_THROW(parser.parse(wsdlFile), Exception);
 }
 
+/**
+ * A schema element may say what it is in one of two ways: a 'type' attribute naming a type, or an
+ * inline xsd:simpleType of its own. XSD forbids both at once, and the parser used to read the type
+ * name and drop the inline restriction without a word - a field carrying a pattern or an
+ * enumeration was accepted by the broker with no check at all, because the check never existed.
+ *
+ * The pair is refused now, and the message names the element, because a WSDL with dozens of types
+ * and one such element is otherwise a search.
+ */
+TEST(WSParserTests,elementWithBothTypeAndInlineSimpleTypeIsRefused)
+{
+    const string conflicting = R"(
+            <xsd:element name="ConflictingLimits">
+                <xsd:complexType>
+                    <xsd:sequence>
+                        <!-- The same shape xmq.wsdl carried: the restriction was silently ignored. -->
+                        <xsd:element name="max_connections" type="xsd:int" maxOccurs="1" minOccurs="0">
+                            <xsd:simpleType>
+                                <xsd:restriction base="xsd:int">
+                                    <xsd:minInclusive value="0"/>
+                                </xsd:restriction>
+                            </xsd:simpleType>
+                        </xsd:element>
+                    </xsd:sequence>
+                </xsd:complexType>
+            </xsd:element>
+)";
+
+    const auto wsdlFile = locateTestWsdlFile();
+    ASSERT_FALSE(wsdlFile.empty()) << "Couldn't locate test/wsdl/Test.wsdl";
+    string wsdl = readTextFile(wsdlFile);
+    const auto schemaEnd = wsdl.find("</xsd:schema>");
+    ASSERT_NE(schemaEnd, string::npos);
+    wsdl.insert(schemaEnd, conflicting);
+
+    const auto dir = makeUniqueTempDir("sptk_wsparser_conflict");
+    const auto conflictingFile = dir / "Conflicting.wsdl";
+    writeTextFile(conflictingFile, wsdl);
+
+    WSParser parser;
+    try
+    {
+        parser.parse(conflictingFile);
+        FAIL() << "A type attribute beside an inline xsd:simpleType must be refused";
+    }
+    catch (const Exception& e)
+    {
+        const string message(e.what());
+        EXPECT_NE(message.find("max_connections"), string::npos) << message;
+        EXPECT_NE(message.find("inline xsd:simpleType"), string::npos) << message;
+    }
+}
+
+/**
+ * The other half of the same rule: an inline restriction on an optional element is checked only
+ * when the element is there. Without that, enabling the restriction turned every document that
+ * left the field out into a rejection, with the empty string reported as an illegal value.
+ */
+TEST(WSParserTests,optionalInlineEnumerationIsCheckedOnlyWhenPresent)
+{
+    const string holder = R"(
+            <xsd:element name="InlineRestrictionHolder">
+                <xsd:complexType>
+                    <xsd:sequence>
+                        <xsd:element name="mode" maxOccurs="1" minOccurs="0">
+                            <xsd:simpleType>
+                                <xsd:restriction base="xsd:string">
+                                    <xsd:enumeration value="none"></xsd:enumeration>
+                                    <xsd:enumeration value="v1"></xsd:enumeration>
+                                </xsd:restriction>
+                            </xsd:simpleType>
+                        </xsd:element>
+                    </xsd:sequence>
+                </xsd:complexType>
+            </xsd:element>
+)";
+
+    const auto wsdlFile = locateTestWsdlFile();
+    ASSERT_FALSE(wsdlFile.empty()) << "Couldn't locate test/wsdl/Test.wsdl";
+    string wsdl = readTextFile(wsdlFile);
+    const auto schemaEnd = wsdl.find("</xsd:schema>");
+    ASSERT_NE(schemaEnd, string::npos);
+    wsdl.insert(schemaEnd, holder);
+
+    const auto dir = makeUniqueTempDir("sptk_wsparser_inline_restriction");
+    const auto holderFile = dir / "InlineRestriction.wsdl";
+    writeTextFile(holderFile, wsdl);
+
+    WSParser parser;
+    ASSERT_NO_THROW(parser.parse(holderFile));
+    const auto outDir = makeUniqueTempDir("sptk_wsparser_inline_restriction_out");
+    ASSERT_NO_THROW(parser.generate(outDir.string().c_str(), "", OpenApiGenerator::Options(), false, "inline_service_ns"));
+
+    const auto implementation = outDir / "CInlineRestrictionHolder.cpp";
+    ASSERT_TRUE(filesystem::exists(implementation)) << implementation.string();
+    const auto text = readTextFile(implementation);
+
+    EXPECT_NE(text.find("if (!m_mode.isNull())"), string::npos) << text;
+    EXPECT_NE(text.find("Type::Enumeration"), string::npos) << text;
+    EXPECT_NE(text.find("\"none\", \"v1\""), string::npos) << text;
+}
+
 } // namespace sptk_test

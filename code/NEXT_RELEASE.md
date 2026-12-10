@@ -1,5 +1,12 @@
 # Next synchronized SPTK / XMQ release
 
+## A schema element may not name a type and restrict it inline
+
+- `wsdl2cxx` read an element's `type` attribute first and, when it was there, never looked at the inline `xsd:simpleType`: the restriction - a pattern, an enumeration - was dropped without a word, and the generated class accepted values the schema says it rejects. XSD forbids the pair, so the parser now refuses it and names the element; before, the schema could say one thing and the generated validation another.
+- A restriction on an optional element is checked only when the element carries a value. The check used to run on the absent field as an empty string, so a restriction that finally took effect rejected every document that left the field out. XMQ's `bind_ip` was written around this: its pattern spells the empty alternative `^(|\d+\.\d+\.\d+\.\d+)$` because the check ran when the field was absent.
+- Found in XMQ's `xmq.wsdl`: nine elements declared both, the listener's `proxy_protocol` enumeration (`none|v1|v2`) among them. Once the enumeration was live, a configuration without that field was refused with "The value '' is invalid for restriction on element Listener.proxy_protocol".
+- Tests: an element carrying both is refused and the message names the element; an optional inline enumeration generates the null-guarded check, and its absent value is not rejected.
+
 ## Bulk inserts read the rows a RETURNING statement produces
 
 - `BulkQuery` appends `RETURNING` whenever it is given the auto-increment column name, and only read that result set when the caller asked for the ids. Without ids it ran the statement through `exec()`, which stops at the first row: PostgreSQL executes these statements in single-row mode, so the rest of the rows and the command completion stayed pending on the connection, and every later insert on that connection inserted nothing while raising nothing. SQLite surfaced the same state as a failed commit - "cannot commit transaction - SQL statements in progress" - and lost the same batches.
