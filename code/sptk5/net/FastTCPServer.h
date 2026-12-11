@@ -408,6 +408,22 @@ protected:
      */
     STCPSocket createConnectionSocket(ServerConnection::Type connectionType, SocketType connectionSocket) const;
 
+    /**
+     * @brief Create the connection socket object, answering with a key set of its own.
+     *
+     * As above, except that an encrypted connection is loaded with @p keys rather than the keys
+     * configured on the server - the per-listener TLS material case. A plain connection ignores
+     * @p keys. Ownership of @p connectionSocket passes to the returned socket: it is closed
+     * exactly once, here or by that socket, never by the caller.
+     *
+     * @param connectionType Connection type.
+     * @param connectionSocket Raw connection socket.
+     * @param keys The TLS material this connection answers with.
+     * @return The connection socket object.
+     */
+    STCPSocket createConnectionSocket(ServerConnection::Type connectionType, SocketType connectionSocket,
+                                      const std::shared_ptr<SSLKeys>& keys) const;
+
 private:
     using SListener = std::shared_ptr<FastTcpServerListener>;
     using Listeners = std::vector<SListener>;

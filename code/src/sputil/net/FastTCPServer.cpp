@@ -480,6 +480,12 @@ shared_ptr<SSLKeys> FastTCPServer::getSSLKeys() const
 
 STCPSocket FastTCPServer::createConnectionSocket(const ServerConnection::Type connectionType, const SocketType connectionSocket) const
 {
+    return createConnectionSocket(connectionType, connectionSocket, getSSLKeys());
+}
+
+STCPSocket FastTCPServer::createConnectionSocket(const ServerConnection::Type connectionType, const SocketType connectionSocket,
+                                                 const std::shared_ptr<SSLKeys>& keys) const
+{
     STCPSocket socket;
 
     try
@@ -488,10 +494,9 @@ STCPSocket FastTCPServer::createConnectionSocket(const ServerConnection::Type co
         {
             const auto sslSocket = make_shared<SSLSocket>();
             socket = sslSocket;
-            const auto keys = getSSLKeys();
             if (!keys)
             {
-                throw Exception("SSL connection can't be created as server has no SSL keys configured");
+                throw Exception("SSL connection can't be created as no SSL keys are given");
             }
             sslSocket->loadKeys(*keys);
             // Performs the server-side TLS handshake (blocking) on the accepted socket.
