@@ -39,6 +39,13 @@
 #include <sptk5/net/Socket.h>
 
 #include <bit>
+#include <string>
+
+#ifndef _WIN32
+#include <sys/stat.h>
+#include <sys/un.h>
+#include <unistd.h>
+#endif
 
 #include <gtest/gtest.h>
 
@@ -135,5 +142,85 @@ TEST(SocketTests, listenBindsEveryAddressWhenNoneIsNamed)
     EXPECT_EQ(htonl(INADDR_ANY), address.sin_addr.s_addr);
     socket.close();
 }
+
+
+#ifndef _WIN32
+
+namespace {
+
+/// The file a Unix-domain listener path would name. Tests below need to look at the filesystem
+/// around bind() and close(), which is the whole contract of the Unix listener.
+bool unixSocketFileExists(const std::string& path)
+{
+    struct stat status = {};
+    return ::lstat(path.c_str(), &status) == 0 && S_ISSOCK(status.st_mode);
+}
+
+} // namespace
+
+TEST(SocketTests, listenUnixCreatesTheSocketFileAndCloseRemovesIt)
+{
+    const std::string path {"/tmp/sptk-unix-listener-test.sock"};
+    ::unlink(path.c_str());
+
+    Socket socket;
+    socket.listenUnix(path);
+    EXPECT_TRUE(unixSocketFileExists(path)) << "bind() should have created the socket file";
+
+    socket.close();
+    EXPECT_FALSE(unixSocketFileExists(path)) << "close() should have removed the file it created";
+}
+
+TEST(SocketTests, listenUnixRefusesAnExistingPathAndLeavesItInPlace)
+{
+    // A file that already exists may belong to a running server: it is refused, never removed.
+    const std::string path {"/tmp/sptk-unix-listener-test-existing.sock"};
+    ::unlink(path.c_str());
+
+    {
+        Socket first;
+        first.listenUnix(path);
+        ASSERT_TRUE(unixSocketFileExists(path));
+
+        Socket second;
+        EXPECT_THROW(second.listenUnix(path), Exception);
+        EXPECT_TRUE(unixSocketFileExists(path)) << "a refused bind must not remove the existing file";
+        // first still owns it; its close removes it.
+    }
+    EXPECT_FALSE(unixSocketFileExists(path));
+}
+
+TEST(SocketTests, listenUnixDoesNotRemoveAFileAnotherSocketNowOwns)
+{
+    // The path is re-created by a second listener while the first is still open - the shape of a
+    // restart after a crash. Closing the first must leave the second's file alone.
+    const std::string path {"/tmp/sptk-unix-listener-replaced.sock"};
+    ::unlink(path.c_str());
+
+    Socket first;
+    first.listenUnix(path);
+    ASSERT_TRUE(unixSocketFileExists(path));
+
+    // Replace the file behind the first socket's back, as another server binding the path would.
+    ::unlink(path.c_str());
+    Socket second;
+    second.listenUnix(path);
+    ASSERT_TRUE(unixSocketFileExists(path));
+
+    first.close();
+    EXPECT_TRUE(unixSocketFileExists(path)) << "the first socket must not unlink the file it no longer owns";
+
+    second.close();
+    EXPECT_FALSE(unixSocketFileExists(path));
+}
+
+TEST(SocketTests, listenUnixRefusesAPathTooLongAndCreatesNothing)
+{
+    const std::string path {"/tmp/" + std::string(200, 'x') + ".sock"};
+    Socket socket;
+    EXPECT_THROW(socket.listenUnix(path), Exception);
+}
+
+#endif
 
 } // namespace sptk_test

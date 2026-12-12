@@ -108,6 +108,15 @@ std::tuple<std::string, uint16_t> ServerConnection::parseAddress(const sockaddr_
             inet_ntop(AF_INET6, &connectionAddress6->sin6_addr, address.data(), sizeof(address));
             port = ntohs(connectionAddress6->sin6_port);
         }
+#ifndef _WIN32
+        else if (connectionAddress->sin_family == AF_UNIX)
+        {
+            // A Unix-domain connection has no peer address: the socket is confined to this machine
+            // and its client is identified by SO_PEERCRED, not by a name. Reported as such rather
+            // than as the "127.0.0.1:0" the default would leave in every log line.
+            address = std::array<char, maxAddressSize> {"unix"};
+        }
+#endif
     }
     return {address.data(), port};
 }

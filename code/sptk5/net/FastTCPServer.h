@@ -84,6 +84,19 @@ public:
     FastTcpServerListener(FastTCPServer& server, const Host& listenerHost, ServerConnection::Type connectionType,
                           int backlog = DEFAULT_LISTEN_BACKLOG);
 
+    /**
+     * @brief Constructor for a Unix-domain socket listener.
+     *
+     * A Unix-domain listener has no host and no port: its identity is the socket path. Only one
+     * listener thread can bind a path, so this form always creates exactly one.
+     * @param server            Fast TCP server that owns this listener.
+     * @param unixPath          Path of the Unix-domain socket file.
+     * @param connectionType    Connection type (plain or encrypted; encryption is refused).
+     * @param backlog           listen() backlog for this listener socket.
+     */
+    FastTcpServerListener(FastTCPServer& server, std::string unixPath, ServerConnection::Type connectionType,
+                          int backlog = DEFAULT_LISTEN_BACKLOG);
+
     ~FastTcpServerListener() override = default;
 
     /**
@@ -93,8 +106,19 @@ public:
 
     /**
      * @brief Returns the listener host.
+     *
+     * A Unix-domain listener has no host, so this returns a default-constructed one; use
+     * unixPath() to identify it.
      */
     Host host() const;
+
+    /**
+     * @brief Path of a Unix-domain listener, empty for a TCP listener.
+     */
+    const std::string& unixPath() const
+    {
+        return m_unixPath;
+    }
 
     /**
      * @brief Stop the running listener and join its thread.
@@ -127,9 +151,10 @@ protected:
 
 private:
     FastTCPServer&         m_server;             ///< Owning server.
-    TCPSocket              m_listenerSocket;     ///< Listener socket.
+    std::unique_ptr<TCPSocket> m_listenerSocket; ///< Listener socket.
     ServerConnection::Type m_connectionType;     ///< Connection type.
     int                    m_backlog;            ///< listen() backlog for this listener socket.
+    std::string            m_unixPath;           ///< Unix-domain listener path; empty for TCP.
     Flag                   m_hasStarted {false}; ///< True once the listener thread has started.
 
     bool acceptConnection(const std::chrono::milliseconds& timeout);
@@ -198,7 +223,10 @@ public:
     bool active() const
     {
         const std::scoped_lock lock(m_mutex);
-        return !m_listeners.empty();
+        // A Unix-domain listener is a listener: a server whose only listener is a socket path is
+        // serving, and the accept path is the same one. Reporting it inactive would have callers
+        // treat a working server as a stopped one.
+        return !m_listeners.empty() || !m_unixListeners.empty();
     }
 
     /**
@@ -210,6 +238,28 @@ public:
      * @param listenerCount     Number of listener threads.
      */
     void addListener(ServerConnection::Type connectionType, const Host& listenerHost, uint16_t listenerCount = 1);
+
+    /**
+     * @brief Start a Unix-domain socket listener.
+     *
+     * One listener thread, always: a path can be bound by one socket at a time, so a second
+     * thread would fail to bind it. Encryption is refused - a Unix-domain socket is already
+     * confined to the local machine, and there is no certificate identity behind it.
+     * @param connectionType    Listener connection type; must not be encrypted.
+     * @param unixPath          Absolute path of the socket file.
+     */
+    void addUnixListener(ServerConnection::Type connectionType, const std::string& unixPath);
+
+    /**
+     * @brief Remove the Unix-domain socket listener on the given path.
+     * @param unixPath          Path of the socket file.
+     */
+    [[maybe_unused]] void removeUnixListener(const std::string& unixPath);
+
+    /**
+     * @brief Get the Unix-domain listener paths of the server.
+     */
+    std::vector<std::string> unixListenerPaths() const;
 
     /**
      * @brief Remove the listener on the selected host and port.
@@ -295,6 +345,26 @@ public:
     {
         // No header is read here, so the address is the socket's own and is not replaced.
         return allowConnection(static_cast<const sockaddr_in*>(peer), listenerHost);
+    }
+
+    /**
+     * @brief Allow or deny an incoming connection, with the identity of the listener it arrived on.
+     *
+     * The three-argument form above names the listener by host and port, which a Unix-domain
+     * listener does not have. This form carries its path too, so a server with both kinds of
+     * listener can tell them apart. The default implementation ignores the path and calls the
+     * three-argument form, so an override of that one still decides.
+     * @param peer              Incoming connection address; may be replaced by an override. For a
+     *                          Unix-domain connection it is zeroed but for the address family.
+     * @param listenerHost      Listener's own host and port; default-constructed for a Unix socket.
+     * @param connectionSocket  The accepted socket, before anything is read from it.
+     * @param listenerPath      Path of the Unix-domain listener, empty for a TCP listener.
+     * @return true if the connection is allowed.
+     */
+    virtual bool allowConnection(sockaddr_in* peer, const Host& listenerHost,
+                                 const SocketType connectionSocket, const std::string& /*listenerPath*/)
+    {
+        return allowConnection(peer, listenerHost, connectionSocket);
     }
 
     /**
@@ -436,14 +506,16 @@ private:
     SocketEvents<ServerConnection>                                           m_socketEvents;        ///< Socket events reactor.
     std::shared_ptr<SSLKeys>                                                 m_keys;                ///< Server SSL keys.
     std::map<Host, Listeners, HostCompare>                                   m_listeners;           ///< Server listeners.
+    std::map<std::string, Listeners>                                         m_unixListeners;       ///< Unix-domain listeners, keyed by path.
     SocketEventCallback<ServerConnection>                                    m_socketEventCallback; ///< Optional socket event callback.
     int                                                                      m_backlog;             ///< listen() backlog for all listener sockets.
 
     /**
      * @brief Accept an incoming connection (called by the listener thread).
+     * @param listenerPath      Path of the Unix-domain listener, empty for a TCP listener.
      */
     void acceptIncoming(ServerConnection::Type connectionType, SocketType connectionFD, sockaddr_in peer,
-                        const Host& listenerHost);
+                        const Host& listenerHost, const std::string& listenerPath);
 
     /**
      * @brief A connection accepted but not yet built, because the client has not spoken.

@@ -233,6 +233,19 @@ protected:
     void listenUnlocked(uint16_t portNumber, bool reusePort, int backlog = DEFAULT_LISTEN_BACKLOG);
 
     /**
+     * @brief Opens the server socket on a Unix-domain socket path (binds/listens).
+     *
+     * A Unix-domain listener has no port and no address: the path is its whole identity, and the
+     * filesystem permissions on it decide who may connect. The file is created by bind() and
+     * removed again when this socket is closed, so a listener that stops does not leave a path
+     * that the next start refuses as already in use. A path that exists already is not removed
+     * here: bind() answers EADDRINUSE, which the caller reports together with the path.
+     * @param path              Absolute path of the socket file.
+     * @param backlog           listen() backlog. See DEFAULT_LISTEN_BACKLOG.
+     */
+    void listenUnixUnlocked(const std::string& path, int backlog = DEFAULT_LISTEN_BACKLOG);
+
+    /**
      * @brief Close socket.
      */
     virtual void closeUnlocked();
@@ -434,6 +447,15 @@ private:
     int32_t               m_protocol;                    ///< Socket protocol.
     std::unique_ptr<Host> m_host;                        ///< Host.
     bool                  m_blockingMode {false};        ///< Blocking mode flag.
+    /// Path of a Unix-domain listener this socket bound, removed by closeUnlocked(). Empty for
+    /// every other socket, which owns no path in the filesystem.
+    std::string           m_unixPath;
+    /// Device and inode of the socket file bind() created for m_unixPath, recorded so that
+    /// closeUnlocked() removes that file and not whatever now carries the same name: a path
+    /// re-created by another server in the meantime must survive this socket's close. Both zero
+    /// when the identity could not be read, which falls back to removing by name.
+    std::uint64_t         m_unixDevice {0};
+    std::uint64_t         m_unixInode {0};
 };
 
 /**

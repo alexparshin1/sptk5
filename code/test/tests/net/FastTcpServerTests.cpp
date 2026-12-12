@@ -52,7 +52,12 @@
 
 #ifndef _WIN32
 #include <netinet/tcp.h>
+#include <poll.h>
 #include <sys/resource.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/un.h>
+#include <unistd.h>
 #endif
 
 using namespace std;
@@ -523,5 +528,283 @@ TEST(FastTcpServerTests, latency)
     }
     server.stop();
 }
+
+
+#ifndef _WIN32
+
+namespace {
+
+/// A socket path of this process's own, under the temporary directory: tests run side by side with
+/// a dev broker and with each other, and a fixed name would let them collide.
+std::string unixTestPath(const std::string& name)
+{
+    return (std::filesystem::temp_directory_path() / ("sptk-" + name + "-" + std::to_string(::getpid()) + ".sock")).string();
+}
+
+bool unixFileExists(const std::string& path)
+{
+    struct stat status = {};
+    return ::lstat(path.c_str(), &status) == 0;
+}
+
+/// A client of a Unix-domain listener: the echo server speaks a byte stream, so a raw descriptor
+/// with a short timeout is all the test needs - and all it should need, since nothing of Socket's
+/// TCP assumptions ought to be involved for the test to pass.
+class UnixEchoClient
+{
+public:
+    explicit UnixEchoClient(const std::string& path)
+    {
+        m_fd = ::socket(AF_UNIX, SOCK_STREAM, 0);
+        if (m_fd < 0)
+        {
+            throw std::runtime_error("socket(AF_UNIX) failed");
+        }
+        sockaddr_un address {};
+        address.sun_family = AF_UNIX;
+        ::memcpy(address.sun_path, path.c_str(), path.size());
+        if (::connect(m_fd, reinterpret_cast<sockaddr*>(&address), sizeof(address)) != 0)
+        {
+            ::close(m_fd);
+            m_fd = -1;
+            throw std::runtime_error("connect failed: " + std::string(strerror(errno)));
+        }
+    }
+
+    ~UnixEchoClient()
+    {
+        if (m_fd >= 0)
+        {
+            ::close(m_fd);
+        }
+    }
+
+    UnixEchoClient(const UnixEchoClient&) = delete;
+    UnixEchoClient& operator = (const UnixEchoClient&) = delete;
+
+    void sendAll(const void* data, const size_t size) const
+    {
+        const auto* bytes = static_cast<const uint8_t*>(data);
+        size_t      sent = 0;
+        while (sent < size)
+        {
+            const auto written = ::send(m_fd, bytes + sent, size - sent, MSG_NOSIGNAL);
+            if (written <= 0)
+            {
+                throw std::runtime_error("send failed");
+            }
+            sent += static_cast<size_t>(written);
+        }
+    }
+
+    /// Read exactly size bytes, or fail the test: the echo server answers every message in full.
+    void receiveAll(void* data, const size_t size) const
+    {
+        auto*       bytes = static_cast<uint8_t*>(data);
+        size_t      received = 0;
+        while (received < size)
+        {
+            pollfd ready {m_fd, POLLIN, 0};
+            if (::poll(&ready, 1, 2000) <= 0)
+            {
+                throw std::runtime_error("timed out waiting for the echo");
+            }
+            const auto read = ::recv(m_fd, bytes + received, size - received, 0);
+            if (read <= 0)
+            {
+                throw std::runtime_error("the connection closed before the echo arrived");
+            }
+            received += static_cast<size_t>(read);
+        }
+    }
+
+private:
+    int m_fd {-1};
+};
+
+} // namespace
+
+TEST(FastTcpServerTests, unixListenerEchoesAndItsFileGoesWithTheListener)
+{
+    const auto path = unixTestPath("echo");
+    ::unlink(path.c_str());
+
+    EchoServer server("FastTcpServer UnixEcho", messageSize, messageSize);
+    server.addUnixListener(ServerConnection::Type::TCP, path);
+    ASSERT_TRUE(server.active());
+    EXPECT_TRUE(unixFileExists(path)) << "bind() should have created the socket file";
+    ASSERT_EQ(1U, server.unixListenerPaths().size());
+    EXPECT_EQ(path, server.unixListenerPaths().front());
+
+    const auto message = makeMessage();
+    {
+        UnixEchoClient client(path);
+        client.sendAll(message.data(), message.size());
+
+        array<uint8_t, messageSize> echoed {};
+        client.receiveAll(echoed.data(), echoed.size());
+        EXPECT_EQ(0, memcmp(message.data(), echoed.data(), messageSize));
+    }
+
+    server.removeUnixListener(path);
+    EXPECT_TRUE(server.unixListenerPaths().empty());
+    EXPECT_FALSE(unixFileExists(path)) << "removing the listener should remove the file it created";
+    EXPECT_THROW(UnixEchoClient client(path), std::runtime_error) << "nothing should accept on the removed path";
+
+    server.stop();
+}
+
+TEST(FastTcpServerTests, unixListenerServesSeveralClientsAtOnce)
+{
+    // One accept thread by design - a path can be bound once - so what is worth proving is that a
+    // single listener does not serialize the accepted connections into one.
+    const auto path = unixTestPath("clients");
+    ::unlink(path.c_str());
+
+    EchoServer server("FastTcpServer UnixClients", messageSize, messageSize);
+    server.addUnixListener(ServerConnection::Type::TCP, path);
+
+    constexpr auto clientCount = 8;
+    vector<unique_ptr<UnixEchoClient>> clients;
+    for (int i = 0; i < clientCount; ++i)
+    {
+        clients.push_back(make_unique<UnixEchoClient>(path));
+    }
+
+    const auto message = makeMessage();
+    for (const auto& client: clients)
+    {
+        client->sendAll(message.data(), message.size());
+    }
+    for (const auto& client: clients)
+    {
+        array<uint8_t, messageSize> echoed {};
+        client->receiveAll(echoed.data(), echoed.size());
+        EXPECT_EQ(0, memcmp(message.data(), echoed.data(), messageSize));
+    }
+
+    clients.clear();
+    server.stop();
+    EXPECT_FALSE(unixFileExists(path)) << "stop() should remove the socket file";
+}
+
+TEST(FastTcpServerTests, unixListenerStopLeavesAFileAnotherServerNowOwns)
+{
+    // The path is re-created while this server is still running - the shape of a restart after a
+    // crash, where the second server binds the path the first one left behind. Stopping the first
+    // must not unlink the second one's file: the identity recorded at bind() is what is compared.
+    const auto path = unixTestPath("replaced");
+    ::unlink(path.c_str());
+
+    EchoServer first("FastTcpServer UnixFirst", messageSize, messageSize);
+    first.addUnixListener(ServerConnection::Type::TCP, path);
+    ASSERT_TRUE(unixFileExists(path));
+
+    ::unlink(path.c_str());
+    EchoServer second("FastTcpServer UnixSecond", messageSize, messageSize);
+    second.addUnixListener(ServerConnection::Type::TCP, path);
+    ASSERT_TRUE(unixFileExists(path));
+
+    first.stop();
+    EXPECT_TRUE(unixFileExists(path)) << "the first server must not remove the file it no longer owns";
+
+    // The second server is still the one answering on it.
+    const auto message = makeMessage();
+    UnixEchoClient client(path);
+    client.sendAll(message.data(), message.size());
+    array<uint8_t, messageSize> echoed {};
+    client.receiveAll(echoed.data(), echoed.size());
+    EXPECT_EQ(0, memcmp(message.data(), echoed.data(), messageSize));
+
+    second.stop();
+    EXPECT_FALSE(unixFileExists(path)) << "the server that owns the file should remove it on stop";
+}
+
+TEST(FastTcpServerTests, unixListenerRefusesASecondListenerOnTheSamePath)
+{
+    const auto path = unixTestPath("duplicate");
+    ::unlink(path.c_str());
+
+    EchoServer server("FastTcpServer UnixDuplicate", messageSize, messageSize);
+    server.addUnixListener(ServerConnection::Type::TCP, path);
+    EXPECT_THROW(server.addUnixListener(ServerConnection::Type::TCP, path), Exception);
+    EXPECT_EQ(1U, server.unixListenerPaths().size()) << "a refused add must not leave a second listener";
+
+    server.stop();
+    EXPECT_FALSE(unixFileExists(path));
+}
+
+TEST(FastTcpServerTests, unixListenerRefusesAPathWhoseDirectoryIsMissing)
+{
+    // bind() cannot create a directory, and the failure has to stay a failure: a listener that
+    // silently did nothing would report a server that serves nothing.
+    const auto path = (std::filesystem::temp_directory_path() / "sptk-no-such-directory-41c9" / "mqtt.sock").string();
+    ::unlink(path.c_str());
+
+    EchoServer server("FastTcpServer UnixMissingDir", messageSize, messageSize);
+    try
+    {
+        server.addUnixListener(ServerConnection::Type::TCP, path);
+        FAIL() << "a path in a missing directory must be refused";
+    }
+    catch (const Exception& exception)
+    {
+        const string message(exception.what());
+        EXPECT_NE(message.find(path), string::npos) << message;
+    }
+    EXPECT_TRUE(server.unixListenerPaths().empty()) << "a refused path must not leave a listener behind";
+
+    server.stop();
+}
+
+TEST(FastTcpServerTests, unixListenerRefusesEncryption)
+{
+    const auto path = unixTestPath("tls");
+    ::unlink(path.c_str());
+
+    EchoServer server("FastTcpServer UnixTls", messageSize, messageSize);
+    EXPECT_THROW(server.addUnixListener(ServerConnection::Type::SSL, path), Exception);
+    EXPECT_TRUE(server.unixListenerPaths().empty());
+    EXPECT_FALSE(unixFileExists(path)) << "a refused listener must not leave a socket file behind";
+
+    server.stop();
+}
+
+TEST(FastTcpServerTests, unixListenerAndTcpListenerServeSideBySide)
+{
+    // Both maps are iterated on start and stop; a regression there would be a listener that never
+    // starts, or a file that is never removed because stop() only walked one of them.
+    const auto path = unixTestPath("mixed");
+    ::unlink(path.c_str());
+
+    EchoServer server("FastTcpServer UnixMixed", messageSize, messageSize);
+    server.addListener(ServerConnection::Type::TCP, Host("127.0.0.1", testPort()));
+    server.addUnixListener(ServerConnection::Type::TCP, path);
+
+    ASSERT_EQ(1U, server.listenerHosts().size());
+    ASSERT_EQ(1U, server.unixListenerPaths().size());
+
+    const auto message = makeMessage();
+
+    TCPSocket tcpClient;
+    tcpClient.open(Host("127.0.0.1", testPort()));
+    tcpClient.write(message.data(), message.size());
+
+    UnixEchoClient unixClient(path);
+    unixClient.sendAll(message.data(), message.size());
+
+    array<uint8_t, messageSize> echoed {};
+    Buffer                     buffer;
+    ASSERT_EQ(messageSize, tcpClient.read(buffer, messageSize));
+    EXPECT_EQ(0, memcmp(message.data(), buffer.data(), messageSize));
+    unixClient.receiveAll(echoed.data(), echoed.size());
+    EXPECT_EQ(0, memcmp(message.data(), echoed.data(), messageSize));
+
+    tcpClient.close();
+    server.stop();
+    EXPECT_FALSE(unixFileExists(path)) << "stop() should remove the Unix listener's file too";
+}
+
+#endif
 
 } // namespace sptk

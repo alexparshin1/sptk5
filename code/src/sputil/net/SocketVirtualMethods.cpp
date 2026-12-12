@@ -44,6 +44,9 @@
 #include <sys/ioctl.h>
 #include <sys/poll.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/un.h>
+#include <unistd.h>
 #endif
 
 #include <fcntl.h>
@@ -275,6 +278,34 @@ void SocketVirtualMethods::closeUnlocked()
         closesocket(socketFd);
 #endif
     }
+
+#ifndef _WIN32
+    // A Unix-domain listener owns its path in the filesystem: the file exists for as long as the
+    // socket is bound, and a later start refuses an existing one rather than removing a file it
+    // did not create. Removing it here is what makes stop-then-start work without an operator
+    // deleting the file by hand - and what keeps a stale file from a crashed run visible, because
+    // a crash never reaches this code.
+    if (!m_unixPath.empty())
+    {
+        // Only the file this socket created. A path that another process has since re-created -
+        // a server that came up over this one's crash - is a live listener, and unlinking it by
+        // name would take that server off the air. The identity is the device and inode read
+        // when bind() made the file; a stat that no longer matches that pair is not ours.
+        struct stat status = {};
+        const bool  identified = m_unixInode != 0;
+        const bool  ours = !identified ||
+                          (::stat(m_unixPath.c_str(), &status) == 0 &&
+                           static_cast<std::uint64_t>(status.st_dev) == m_unixDevice &&
+                           static_cast<std::uint64_t>(status.st_ino) == m_unixInode);
+        if (ours)
+        {
+            (void) ::unlink(m_unixPath.c_str());
+        }
+        m_unixPath.clear();
+        m_unixDevice = 0;
+        m_unixInode = 0;
+    }
+#endif
 }
 
 void SocketVirtualMethods::shutdownUnlocked() const noexcept
@@ -550,6 +581,73 @@ void SocketVirtualMethods::bindUnlocked(const char* address, const uint32_t port
     {
         throwSocketError("Can't bind socket to port " + to_string(portNumber));
     }
+}
+
+void SocketVirtualMethods::listenUnixUnlocked(const std::string& path, const int backlog)
+{
+#ifdef _WIN32
+    throw Exception("Unix-domain sockets are not available on Windows");
+#else
+    if (path.empty())
+    {
+        throw Exception("Unix-domain socket path is empty");
+    }
+
+    if (m_socketFd != INVALID_SOCKET)
+    {
+        closeUnlocked();
+    }
+
+    // AF_UNIX whatever m_domain says: this socket is a Unix-domain listener, and the domain it
+    // was constructed with belongs to the TCP side of the API. The descriptor is the only thing
+    // the rest of the class uses, and accept()/recv()/poll() on it do not care about the domain.
+    m_socketFd = socket(AF_UNIX, m_type, 0);
+    if (m_socketFd == INVALID_SOCKET)
+    {
+        throwSocketError("Can't create Unix-domain socket");
+    }
+
+    m_blockingMode = true;
+
+    sockaddr_un address = {};
+    address.sun_family = AF_UNIX;
+    if (path.size() >= sizeof(address.sun_path))
+    {
+        closeUnlocked();
+        throw Exception("Unix-domain socket path is too long (at most " +
+                        to_string(sizeof(address.sun_path) - 1) + " bytes): " + path);
+    }
+    memcpy(address.sun_path, path.c_str(), path.size());
+
+    if (::bind(m_socketFd, bit_cast<sockaddr*>(&address), sizeof(address)) != 0)
+    {
+        const auto error = getSocketError();
+        closeUnlocked();
+        if (error == EADDRINUSE)
+        {
+            throw Exception("Unix-domain socket path already exists: " + path);
+        }
+        throw Exception("Can't bind Unix-domain socket to " + path + "; " + strerror(error));
+    }
+
+    // From here the file exists and is this socket's: recorded before listen(), so that a listen()
+    // that fails removes it in closeUnlocked() instead of leaving a path the next start refuses as
+    // already in use. The identity is read now, while nothing else can have replaced the file.
+    m_unixPath = path;
+    struct stat status = {};
+    if (::stat(path.c_str(), &status) == 0)
+    {
+        m_unixDevice = static_cast<std::uint64_t>(status.st_dev);
+        m_unixInode = static_cast<std::uint64_t>(status.st_ino);
+    }
+
+    if (::listen(m_socketFd, backlog) != 0)
+    {
+        const auto error = getSocketError();
+        closeUnlocked();
+        throw Exception("Can't listen on Unix-domain socket " + path + "; " + strerror(error));
+    }
+#endif
 }
 
 void SocketVirtualMethods::listenUnlocked(const uint16_t portNumber, const bool reusePort, const int backlog)
@@ -944,10 +1042,10 @@ void throwSocketError(const String& message, const std::source_location& locatio
             break;
     }
 
-    if (errno != 0)
-    {
-        CERR("ERRNO is " << errno);
-    }
+    // Nothing is written to stderr here. A diagnostic that only reaches the terminal - no engine,
+    // no level, no prefix - turns a caller's handled failure into noise on its own output: it
+    // surfaced as "ERRNO is 95" on every non-TCP socket asking for a TCP option, from a failure
+    // the caller had already decided to ignore. The exception below, when there is one, says it.
 
     if (!errorStr.empty())
     {

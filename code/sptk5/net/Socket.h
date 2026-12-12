@@ -267,6 +267,21 @@ public:
     }
 
     /**
+     * @brief Opens the server socket on a Unix-domain socket path (binds/listens).
+     *
+     * The path is the listener's identity, and the filesystem permissions on the socket file are
+     * what admits a client. The file is created here and removed again when this socket is
+     * closed. An existing path is refused, not removed: it may belong to a running server.
+     * @param path              Absolute path of the socket file.
+     * @param backlog           listen() backlog. See DEFAULT_LISTEN_BACKLOG.
+     */
+    void listenUnix(const std::string& path, const int backlog = DEFAULT_LISTEN_BACKLOG)
+    {
+        const std::unique_lock lock(m_mutex);
+        listenUnixUnlocked(path, backlog);
+    }
+
+    /**
      * @brief Closes the socket connection.
      */
     void close()
@@ -288,6 +303,19 @@ public:
     {
         const std::shared_lock lock(m_mutex);
         return activeUnlocked();
+    }
+
+    /**
+     * @brief Whether this socket is a Unix-domain one.
+     *
+     * Asked before any TCP-only option is set: TCP_NODELAY and its neighbours are refused by the
+     * kernel with EOPNOTSUPP on a Unix-domain socket, and a caller that only wants the option when
+     * it means something has no other way to tell the two apart - domain() is protected.
+     */
+    [[nodiscard]] bool isUnix() const
+    {
+        const std::shared_lock lock(m_mutex);
+        return getDomainUnlocked() == AF_UNIX;
     }
 
     /**

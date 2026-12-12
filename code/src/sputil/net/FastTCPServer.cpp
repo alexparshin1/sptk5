@@ -110,24 +110,47 @@ FastTcpServerListener::FastTcpServerListener(FastTCPServer& server, const Host& 
                                              const int backlog)
     : Thread("FastTcpServer::Listener")
     , m_server(server)
+    , m_listenerSocket(std::make_unique<TCPSocket>())
     , m_connectionType(connectionType)
     , m_backlog(backlog)
 {
-    m_listenerSocket.host(listenerHost);
+    m_listenerSocket->host(listenerHost);
+}
+
+FastTcpServerListener::FastTcpServerListener(FastTCPServer& server, std::string unixPath, const ServerConnection::Type connectionType,
+                                             const int backlog)
+    : Thread("FastTCPServer::UnixListener")
+    , m_server(server)
+    , m_listenerSocket(std::make_unique<TCPSocket>(AF_UNIX))
+    , m_connectionType(connectionType)
+    , m_backlog(backlog)
+    , m_unixPath(std::move(unixPath))
+{
 }
 
 void FastTcpServerListener::listen()
 {
     if (!running())
     {
-        m_listenerSocket.listen(0, true, m_backlog);
+        if (m_unixPath.empty())
+        {
+            m_listenerSocket->listen(0, true, m_backlog);
+        }
+        else
+        {
+            m_listenerSocket->listenUnix(m_unixPath, m_backlog);
+        }
         run();
     }
 }
 
 Host FastTcpServerListener::host() const
 {
-    return m_listenerSocket.host();
+    // A Unix-domain listener has no host: its socket was never given one, and asking it for one
+    // would throw "Host is not set" on the first accepted connection. The empty Host is the
+    // answer the accept path is written for - it tells TCP apart from Unix by the path it is
+    // handed alongside, not by the host.
+    return m_unixPath.empty() ? m_listenerSocket->host() : Host {};
 }
 
 void FastTcpServerListener::requestStop()
@@ -141,9 +164,9 @@ void FastTcpServerListener::requestStop()
 void FastTcpServerListener::stop()
 {
     requestStop();
-    if (m_listenerSocket.active())
+    if (m_listenerSocket->active())
     {
-        m_listenerSocket.close();
+        m_listenerSocket->close();
     }
     join();
 }
@@ -153,7 +176,7 @@ bool FastTcpServerListener::acceptConnection(const chrono::milliseconds& timeout
     try
     {
         // Wait for at least one pending connection (or terminate timeout).
-        if (!m_listenerSocket.readyToRead(timeout))
+        if (!m_listenerSocket->readyToRead(timeout))
         {
             return false;
         }
@@ -161,7 +184,7 @@ bool FastTcpServerListener::acceptConnection(const chrono::milliseconds& timeout
         // Drain the accepting backlog with consecutive accept() calls, without
         // re-polling between connections. This minimizes the number of syscalls per
         // accepted connection when connections arrive in bursts.
-        const auto listenerFd = m_listenerSocket.fd();
+        const auto listenerFd = m_listenerSocket->fd();
         auto       acceptedAny = false;
         while (!terminated())
         {
@@ -179,7 +202,7 @@ bool FastTcpServerListener::acceptConnection(const chrono::milliseconds& timeout
                 break;
             }
             m_server.acceptIncoming(m_connectionType, connectionFD, *bit_cast<const sockaddr_in*>(&connectionStorage),
-                                    m_listenerSocket.host());
+                                    host(), m_unixPath);
             acceptedAny = true;
         }
         return acceptedAny;
@@ -241,19 +264,19 @@ void FastTcpServerListener::threadFunction()
         // how often the terminated() flag is re-checked.
         constexpr auto acceptTimeout = chrono::milliseconds(100);
 
-        m_listenerSocket.blockingMode(false);
+        m_listenerSocket->blockingMode(false);
 
-        while (!terminated() && m_listenerSocket.active())
+        while (!terminated() && m_listenerSocket->active())
         {
-            if (!acceptConnection(acceptTimeout) && !m_listenerSocket.active())
+            if (!acceptConnection(acceptTimeout) && !m_listenerSocket->active())
             {
                 break;
             }
         }
 
-        if (m_listenerSocket.active())
+        if (m_listenerSocket->active())
         {
-            m_listenerSocket.close();
+            m_listenerSocket->close();
         }
     }
     catch (const Exception& e)
@@ -348,6 +371,13 @@ void FastTCPServer::start()
             listener->listen();
         }
     }
+    for (const auto& listeners: m_unixListeners | views::values)
+    {
+        for (const auto& listener: listeners)
+        {
+            listener->listen();
+        }
+    }
 }
 
 void FastTCPServer::stop()
@@ -369,6 +399,13 @@ void FastTCPServer::stop()
                 listener->requestStop();
             }
         }
+        for (const auto& listeners: m_unixListeners | views::values)
+        {
+            for (const auto& listener: listeners)
+            {
+                listener->requestStop();
+            }
+        }
         for (const auto& listeners: m_listeners | views::values)
         {
             for (const auto& listener: listeners)
@@ -376,7 +413,15 @@ void FastTCPServer::stop()
                 listener->stop();
             }
         }
+        for (const auto& listeners: m_unixListeners | views::values)
+        {
+            for (const auto& listener: listeners)
+            {
+                listener->stop();
+            }
+        }
         m_listeners.clear();
+        m_unixListeners.clear();
     }
 
     closeAllConnections();
@@ -413,6 +458,71 @@ void FastTCPServer::addListener(const ServerConnection::Type connectionType, con
     {
         listener->waitUntilStarted(100ms);
     }
+}
+
+void FastTCPServer::addUnixListener(const ServerConnection::Type connectionType, const std::string& unixPath)
+{
+    const scoped_lock lock(m_mutex);
+
+    if (ServerConnection::isEncrypted(connectionType))
+    {
+        throw Exception("Cannot add an encrypted Unix-domain listener: TLS is not available on "
+                        "a Unix-domain socket (" + unixPath + ")");
+    }
+
+    auto& listeners = m_unixListeners[unixPath];
+    if (!listeners.empty())
+    {
+        throw Exception("Unix-domain socket path is already used: " + unixPath);
+    }
+
+    // One listener thread, whatever the caller wants: a path can be bound by one socket at a time,
+    // so a second thread's bind() would fail with EADDRINUSE and the listener would never start.
+    auto listener = make_shared<FastTcpServerListener>(*this, unixPath, connectionType, m_backlog);
+    listeners.push_back(listener);
+    try
+    {
+        listener->listen();
+    }
+    catch (...)
+    {
+        // The entry holds a listener that never bound: drop it, so the path can be tried again and
+        // unixListenerPaths() does not claim a listener the server does not have.
+        m_unixListeners.erase(unixPath);
+        throw;
+    }
+    listener->waitUntilStarted(100ms);
+}
+
+[[maybe_unused]] void FastTCPServer::removeUnixListener(const std::string& unixPath)
+{
+    const scoped_lock lock(m_mutex);
+
+    const auto itor = m_unixListeners.find(unixPath);
+    if (itor == m_unixListeners.end())
+    {
+        return;
+    }
+
+    for (const auto& listener: itor->second)
+    {
+        listener->stop();
+    }
+
+    m_unixListeners.erase(itor);
+}
+
+vector<string> FastTCPServer::unixListenerPaths() const
+{
+    vector<string> paths;
+
+    const scoped_lock lock(m_mutex);
+    for (const auto& path: m_unixListeners | views::keys)
+    {
+        paths.push_back(path);
+    }
+
+    return paths;
 }
 
 [[maybe_unused]] void FastTCPServer::removeListener(const Host& listenerHost)
@@ -524,12 +634,14 @@ STCPSocket FastTCPServer::createConnectionSocket(const ServerConnection::Type co
 }
 
 void FastTCPServer::acceptIncoming(const ServerConnection::Type connectionType, const SocketType connectionFD,
-                                   sockaddr_in peer, const Host& listenerHost)
+                                   sockaddr_in peer, const Host& listenerHost, const std::string& listenerPath)
 {
     // peer is this function's own copy: an override of allowConnection() that reads a PROXY
     // protocol header rewrites it, and what it writes is what every step below - the pending
-    // queue, the connection object, its log lines - carries from here on.
-    if (!allowConnection(&peer, listenerHost, connectionFD))
+    // queue, the connection object, its log lines - carries from here on. For a Unix-domain
+    // connection the address family is AF_UNIX and the rest of it is meaningless: there is no
+    // peer address on that socket, only the credentials SO_PEERCRED reports.
+    if (!allowConnection(&peer, listenerHost, connectionFD, listenerPath))
     {
         closeSocketHandle(connectionFD);
         return;
