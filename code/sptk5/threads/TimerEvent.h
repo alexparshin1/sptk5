@@ -75,6 +75,11 @@ public:
         return m_cancelled.load(std::memory_order_acquire);
     }
 
+    [[nodiscard]] uint64_t sequence() const noexcept
+    {
+        return m_sequence;
+    }
+
 private:
     // No mutex. It used to be here for one thing only - cancel() clearing the callback while fire()
     // was copying it - and it was 40 of the event's 96 bytes, on an object a busy broker keeps one
@@ -89,6 +94,7 @@ private:
     const Callback                    m_callback;        ///< Event callback, given when the event is made.
     int                               m_repeatCount {0}; ///< Number of event repeats, -1 means no limit; the timer thread's own.
     std::atomic_bool                  m_cancelled {false}; ///< Set by cancel(), read before firing.
+    const uint64_t                    m_sequence;         ///< Unique key within TimerEvents; see sequence().
 
     /**
      * @return event fire at timestamp.

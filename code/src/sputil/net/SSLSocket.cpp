@@ -628,13 +628,13 @@ size_t SSLSocket::sendUnlocked(const uint8_t* buffer, const size_t len)
         switch (errorCode)
         {
             case SSL_ERROR_WANT_READ:
-                if (!readyToReadUnlocked(milliseconds(timeout)))
+                if (!readyToReadUnlocked(writeWaitTimeout(milliseconds(timeout))))
                 {
                     throw Exception("SSL write timeout (wait for read)");
                 }
                 break;
             case SSL_ERROR_WANT_WRITE:
-                if (!readyToWriteUnlocked(milliseconds(timeout)))
+                if (!readyToWriteUnlocked(writeWaitTimeout(milliseconds(timeout))))
                 {
                     throw Exception("SSL write timeout (wait for write)");
                 }

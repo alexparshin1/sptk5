@@ -272,7 +272,9 @@ void SocketVirtualMethods::closeUnlocked()
     if (const auto socketFd = m_socketFd.exchange(INVALID_SOCKET); socketFd != INVALID_SOCKET)
     {
 #ifndef _WIN32
-        shutdown(socketFd, SHUT_RDWR);
+        // Socket::close() already woke any thread parked in a blocking call with shutdown()
+        // before taking the socket lock; a second shutdown here was a syscall per close that
+        // changed nothing. The direct closeUnlocked() callers are error paths with no waiter.
         close(socketFd);
 #else
         closesocket(socketFd);
@@ -895,7 +897,10 @@ size_t SocketVirtualMethods::sendUnlocked(const uint8_t* buffer, const size_t le
             if (auto error = getSocketError();
                 error == EAGAIN || error == EINTR || error == EINPROGRESS)
             {
-                if (!readyToWriteUnlocked(10s))
+                // The wait is capped by the write deadline when one is set, so a peer that stops
+                // reading cannot park this thread forever; without one the wait is the old ten
+                // seconds per attempt.
+                if (!readyToWriteUnlocked(writeWaitTimeout(10s)))
                 {
                     throw ConnectionException("Can't write to socket: timeout");
                 }

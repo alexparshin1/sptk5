@@ -65,6 +65,11 @@ public:
     void schedule(const STimerEvent& event);
 
     /**
+     * @brief Cancel and remove a scheduled event.
+     */
+    void cancel(const STimerEvent& event);
+
+    /**
      * @brief Clear all scheduled events.
      */
     void clear();

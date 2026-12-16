@@ -181,6 +181,16 @@ public:
     }
 
     /**
+     * @brief Attaches an accepted handle whose O_NONBLOCK is already set (accept4 SOCK_NONBLOCK).
+     * Keeps the cached blocking mode in step without another fcntl().
+     */
+    void attachAccepted(const SocketType socketHandle, const bool nonBlocking)
+    {
+        const std::unique_lock lock(m_mutex);
+        attachAcceptedUnlocked(socketHandle, nonBlocking);
+    }
+
+    /**
      * @brief Detaches the socket handle, setting it to INVALID_SOCKET.
      * The original socket handle is returned.
      * @return Detached socket handle.
@@ -496,6 +506,20 @@ public:
     {
         const std::unique_lock lock(m_mutex);
         return readyToWriteUnlocked(timeout);
+    }
+
+    /**
+     * @brief Bound the wait inside write() by an absolute deadline.
+     *
+     * write() otherwise waits up to ten seconds per attempt and loops until the peer drains,
+     * so a client that stops reading parks the calling thread for as long as it likes. With a
+     * deadline set, every wait inside the write is capped by the time left, and once it passes
+     * the write throws TimeoutException instead. Clear it by passing an empty optional.
+     */
+    void setWriteDeadline(const std::optional<std::chrono::steady_clock::time_point>& deadline)
+    {
+        const std::unique_lock lock(m_mutex);
+        setWriteDeadlineUnlocked(deadline);
     }
 
     /**

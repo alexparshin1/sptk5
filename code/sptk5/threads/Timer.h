@@ -88,6 +88,11 @@ public:
      */
     [[nodiscard]] STimerEvent repeat(std::chrono::microseconds interval, const TimerEvent::Callback& eventCallback, int repeatCount = -1) const;
 
+    /**
+     * @brief Cancel an event and drop it from the queue now, not when it would have fired.
+     */
+    void cancel(const STimerEvent& event);
+
 private:
     std::shared_ptr<TimerThread> m_timerThread {std::make_shared<TimerThread>()}; ///< Event processing thread.
 };

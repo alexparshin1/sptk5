@@ -42,63 +42,86 @@ using namespace std;
 namespace sptk {
 void TimerEvents::add(const std::shared_ptr<TimerEvent>& event)
 {
-    auto when = event->mcs_since_epoch();
+    if (!event)
+    {
+        return;
+    }
+    const auto key = std::make_pair(event->mcs_since_epoch(), event->sequence());
 
     std::unique_lock lock(m_mutex);
-    if (const auto iterator = m_events.emplace(when, event);
-        iterator == m_events.begin())
+    const bool wasEmpty = m_events.empty();
+    const bool earlier = !wasEmpty && key < m_events.begin()->first;
+    if (const auto [iterator, inserted] = m_events.emplace(key, event);
+        inserted && (wasEmpty || earlier))
     {
-        m_semaphore.release();
+        m_condition.notify_one();
+    }
+}
+
+void TimerEvents::cancel(const STimerEvent& event)
+{
+    if (!event)
+    {
+        return;
+    }
+    const auto key = std::make_pair(event->mcs_since_epoch(), event->sequence());
+    std::unique_lock lock(m_mutex);
+    if (const auto iterator = m_events.find(key);
+        iterator != m_events.end() && iterator->second == event)
+    {
+        // No notification: the timer thread already waits until no later than this event's
+        // deadline, and the next event is not earlier than the one removed. Waking it here would
+        // turn every short-lived event into a timer-thread wakeup.
+        m_events.erase(iterator);
     }
 }
 
 STimerEvent TimerEvents::next()
 {
-    auto event = front();
-    if (!event && m_semaphore.try_acquire_for(std::chrono::milliseconds(100)))
-    {
-        // Wait interrupted
-        event = front();
-    }
-
-    if (!event)
-    {
-        return {};
-    }
-
-    const auto when = event->when();
-    if (when < std::chrono::system_clock::now())
-    {
-        std::unique_lock lock(m_mutex);
-        event = m_events.begin()->second;
-        m_events.erase(m_events.begin());
-        return event;
-    }
-
-    if (m_semaphore.try_acquire_until(when))
-    {
-        // Wait interrupted
-        return {};
-    }
-
     std::unique_lock lock(m_mutex);
-    if (!m_events.empty())
+    while (true)
     {
-        event = m_events.begin()->second;
-        m_events.erase(m_events.begin());
+        if (m_terminated)
+        {
+            return {};
+        }
+
+        while (!m_events.empty() && m_events.begin()->second->cancelled())
+        {
+            m_events.erase(m_events.begin());
+        }
+
+        if (m_events.empty())
+        {
+            m_condition.wait(lock, [this]
+            {
+                return m_terminated || !m_events.empty();
+            });
+            continue;
+        }
+
+        const auto event = m_events.begin()->second;
+        const auto when = event->when();
+        if (when <= std::chrono::system_clock::now())
+        {
+            m_events.erase(m_events.begin());
+            return event;
+        }
+
+        m_condition.wait_until(lock, when);
     }
-    return event;
 }
 
 void TimerEvents::clear()
 {
     std::unique_lock lock(m_mutex);
     m_events.clear();
+    m_condition.notify_all();
 }
 
 bool TimerEvents::empty() const
 {
-    std::shared_lock lock(m_mutex);
+    std::unique_lock lock(m_mutex);
     return m_events.empty();
 }
 
@@ -106,37 +129,13 @@ void TimerEvents::terminate()
 {
     std::unique_lock lock(m_mutex);
     m_terminated = true;
-    m_semaphore.release();
+    m_condition.notify_all();
 }
 
 bool TimerEvents::terminated() const
 {
-    std::shared_lock lock(m_mutex);
-    return m_terminated;
-}
-
-STimerEvent TimerEvents::front()
-{
     std::unique_lock lock(m_mutex);
-
-    if (m_terminated)
-    {
-        return {};
-    }
-
-    while (!m_events.empty())
-    {
-        if (const auto iterator = m_events.begin();
-            iterator->second->cancelled())
-        {
-            m_events.erase(iterator);
-        }
-        else
-        {
-            return m_events.begin()->second;
-        }
-    }
-    return {};
+    return m_terminated;
 }
 
 } // namespace sptk

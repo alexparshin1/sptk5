@@ -79,6 +79,16 @@ void TimerThread::schedule(const STimerEvent& event)
     m_scheduledEvents.add(event);
 }
 
+void TimerThread::cancel(const STimerEvent& event)
+{
+    if (!event)
+    {
+        return;
+    }
+    event->cancel();
+    m_scheduledEvents.cancel(event);
+}
+
 void TimerThread::clear()
 {
     m_scheduledEvents.clear();

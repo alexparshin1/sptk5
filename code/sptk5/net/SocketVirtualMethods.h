@@ -328,6 +328,19 @@ protected:
     virtual void attachUnlocked(SocketType socketHandle, bool accept);
 
     /**
+     * @brief Attach an accepted socket handle whose non-blocking mode is already set by accept4().
+     */
+    void attachAcceptedUnlocked(const SocketType socketHandle, const bool nonBlocking)
+    {
+        if (activeUnlocked())
+        {
+            closeUnlocked();
+        }
+        m_socketFd = socketHandle;
+        m_blockingMode = !nonBlocking;
+    }
+
+    /**
      * @brief Detaches the socket handle, setting it to INVALID_SOCKET.
      * Closes the socket without affecting the returned socket handle.
      * @return Detached socket handle.
@@ -411,6 +424,34 @@ protected:
     std::chrono::milliseconds ioWaitTimeout(const std::chrono::milliseconds& timeout) const;
     std::optional<std::chrono::steady_clock::time_point> m_ioDeadline;
     bool m_deadlineSavedBlockingMode {false};
+
+    /**
+     * @brief Bound the wait inside sendUnlocked() by an absolute deadline.
+     *
+     * sendUnlocked() otherwise waits up to ten seconds per attempt and loops until the peer
+     * drains, so a client that stops reading parks the calling thread for as long as it likes.
+     * With a deadline set, every wait inside the write is capped by the time left, and once it
+     * passes the write throws TimeoutException instead. The caller owns the lock, as for the
+     * rest of the *Unlocked() family.
+     */
+    void setWriteDeadlineUnlocked(const std::optional<std::chrono::steady_clock::time_point>& deadline)
+    {
+        m_writeDeadline = deadline;
+    }
+
+    /** The remaining time until the write deadline, or the whole timeout when none is set. */
+    [[nodiscard]] std::chrono::milliseconds writeWaitTimeout(const std::chrono::milliseconds& timeout) const
+    {
+        if (!m_writeDeadline)
+            return timeout;
+        const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(
+            *m_writeDeadline - std::chrono::steady_clock::now());
+        if (remaining.count() <= 0)
+            throw TimeoutException("Socket write deadline exceeded");
+        return std::min(timeout, remaining);
+    }
+
+    std::optional<std::chrono::steady_clock::time_point> m_writeDeadline;
 
     /**
      * @brief Get socket domain type.

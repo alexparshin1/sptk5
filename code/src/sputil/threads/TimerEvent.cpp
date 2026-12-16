@@ -2,16 +2,22 @@
 #include <sptk5/Printer.h>
 #include <sptk5/threads/TimerEvent.h>
 
+#include <atomic>
 #include <utility>
 
 using namespace std;
 using namespace sptk;
+
+namespace {
+atomic_uint64_t nextTimerEventSequence {1};
+}
 
 TimerEvent::TimerEvent(const DateTime::time_point timestamp, Callback eventCallback, const std::chrono::microseconds repeatInterval, const int repeatCount)
     : m_when(timestamp)
     , m_repeatInterval(repeatInterval)
     , m_callback(std::move(eventCallback))
     , m_repeatCount(repeatCount)
+    , m_sequence(nextTimerEventSequence.fetch_add(1, std::memory_order_relaxed))
 {
 }
 

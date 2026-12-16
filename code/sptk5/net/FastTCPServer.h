@@ -307,6 +307,21 @@ public:
     }
 
     /**
+     * @brief Create a ServerConnection object, told which listener accepted it.
+     *
+     * The accept path knows the listener host and path; the older overload above does not. The
+     * default calls it, so existing overrides keep working.
+     */
+    virtual SServerConnection createConnection(ServerConnection::Type connectionType, const SocketType connectionSocket,
+                                               const sockaddr_in* peer, const Host& listenerHost,
+                                               const std::string& listenerPath)
+    {
+        (void) listenerHost;
+        (void) listenerPath;
+        return createConnection(connectionType, connectionSocket, peer);
+    }
+
+    /**
      * @brief Allow or deny an incoming connection, without the accepted socket.
      *
      * Kept for servers written against earlier SPTK releases: the three-argument form below calls
@@ -525,6 +540,8 @@ private:
         ServerConnection::Type                type;     ///< What the listener it arrived on serves.
         SocketType                            socket;   ///< Accepted socket, nothing read from it.
         sockaddr_in                           peer;     ///< Copied: the caller's pointer does not outlive the call.
+        std::shared_ptr<Host>                 listenerHost; ///< The listener it arrived on (copyable).
+        std::string                           listenerPath; ///< Unix path; empty for TCP.
         std::chrono::steady_clock::time_point deadline; ///< When to give up on it and close it.
     };
 
@@ -539,7 +556,8 @@ private:
      * What acceptIncoming() used to do inline, and what the waiter thread does for a connection
      * that kept it waiting.
      */
-    void buildConnection(ServerConnection::Type connectionType, SocketType connectionFD, const sockaddr_in& peer);
+    void buildConnection(ServerConnection::Type connectionType, SocketType connectionFD, const sockaddr_in& peer,
+                         const Host& listenerHost, const std::string& listenerPath);
 
     /**
      * @brief Wait for encrypted connections to say something, off the listener thread.

@@ -195,7 +195,15 @@ bool FastTcpServerListener::acceptConnection(const chrono::milliseconds& timeout
             // garbled peer addresses in logs.
             sockaddr_storage connectionStorage = {};
             socklen_t        addressLength = sizeof(connectionStorage);
-            const auto       connectionFD = ::accept(listenerFd, bit_cast<sockaddr*>(&connectionStorage), &addressLength);
+#if defined(__linux__)
+            // accept4 sets O_NONBLOCK in the kernel: the accepted socket is non-blocking from the
+            // first call, so tuneSocket() need not spend two fcntl() syscalls setting it.
+            const auto acceptFlags = ServerConnection::isEncrypted(m_connectionType) ? SOCK_CLOEXEC
+                                                                                    : (SOCK_NONBLOCK | SOCK_CLOEXEC);
+            const auto connectionFD = ::accept4(listenerFd, bit_cast<sockaddr*>(&connectionStorage), &addressLength, acceptFlags);
+#else
+            const auto connectionFD = ::accept(listenerFd, bit_cast<sockaddr*>(&connectionStorage), &addressLength);
+#endif
             if (connectionFD == INVALID_SOCKET)
             {
                 // Backlog drained (EWOULDBLOCK/EAGAIN) or transient error: stop draining.
@@ -340,7 +348,7 @@ void FastTCPServer::waitForPendingConnections()
             {
                 // Spoken, or gone: a connection the client closed polls readable and then reads
                 // nothing, and building it fails and closes it, which is the right end for it.
-                buildConnection(pending.type, pending.socket, pending.peer);
+                buildConnection(pending.type, pending.socket, pending.peer, *pending.listenerHost, pending.listenerPath);
             }
             else if (pending.deadline <= now)
             {
@@ -615,7 +623,11 @@ STCPSocket FastTCPServer::createConnectionSocket(const ServerConnection::Type co
         else
         {
             socket = make_shared<TCPSocket>();
+#if defined(__linux__)
+            socket->attachAccepted(connectionSocket, true);
+#else
             socket->attach(connectionSocket, false);
+#endif
         }
     }
     catch (...)
@@ -655,23 +667,23 @@ void FastTCPServer::acceptIncoming(const ServerConnection::Type connectionType, 
     {
         {
             const scoped_lock lock(m_pendingMutex);
-            m_pending.push_back({connectionType, connectionFD, peer,
+            m_pending.push_back({connectionType, connectionFD, peer, std::make_shared<Host>(listenerHost), listenerPath,
                                  chrono::steady_clock::now() + silentConnectionTimeout});
         }
         m_pendingArrived.notify_one();
         return;
     }
 
-    buildConnection(connectionType, connectionFD, peer);
+    buildConnection(connectionType, connectionFD, peer, listenerHost, listenerPath);
 }
 
 void FastTCPServer::buildConnection(const ServerConnection::Type connectionType, const SocketType connectionFD,
-                                    const sockaddr_in& peer)
+                                    const sockaddr_in& peer, const Host& listenerHost, const std::string& listenerPath)
 {
     shared_ptr<ServerConnection> connection;
     try
     {
-        connection = createConnection(connectionType, connectionFD, &peer);
+        connection = createConnection(connectionType, connectionFD, &peer, listenerHost, listenerPath);
     }
     catch (const Exception& e)
     {

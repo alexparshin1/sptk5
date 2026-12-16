@@ -67,6 +67,11 @@ STimerEvent Timer::fireAt(const DateTime::time_point& timestamp, const TimerEven
     return event;
 }
 
+void Timer::cancel(const STimerEvent& event)
+{
+    m_timerThread->cancel(event);
+}
+
 STimerEvent Timer::repeat(microseconds interval, const TimerEvent::Callback& eventCallback, int repeatCount) const
 {
     if (eventCallback == nullptr)
