@@ -124,14 +124,17 @@ public:
 
     /**
      * Offer an application-layer protocol in the TLS handshake, as one length-prefixed entry
-     * the way Mosquitto's bridge_alpn does. At most 254 bytes are offered. Configure before opening.
+     * the way Mosquitto's bridge_alpn does. At most 254 bytes are accepted; longer values and
+     * embedded NUL bytes throw. Configure before opening.
      */
     void setALPNProtocols(const String& protocols);
 
     /**
      * Require a stapled OCSP response in the client handshake, rejecting the connection when
-     * the response is missing, invalid, expired, revoked or not good for every certificate.
-     * Uses a private context, not the shared server-context cache. Configure before opening.
+     * the response is missing, invalid or expired, has no status for the peer certificate, or
+     * reports the certificate as revoked or unknown. Any revoked, unknown or expired status in
+     * the response also refuses the handshake. Uses a private context, not the shared
+     * server-context cache. Configure before opening.
      */
     void requireOCSPStapling(bool required = true);
 

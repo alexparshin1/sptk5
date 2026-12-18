@@ -94,12 +94,51 @@ void setSniHostName(SSL* ssl, const char* peerName)
         throw Exception("Can't set TLS SNI host name");
 }
 
+/// Find the issuer of certificate in the peer chain or the context trust store. The returned
+/// certificate is owned by the chain or the store and lives at least as long as the handshake.
+X509* findIssuerCertificate(SSL* ssl, STACK_OF(X509)* chain, X509* certificate)
+{
+    const auto isIssuer = [certificate](X509* candidate)
+    {
+        return candidate != nullptr && X509_check_issued(candidate, certificate) == X509_V_OK;
+    };
+
+    if (chain != nullptr)
+    {
+        for (int i = 0; i < sk_X509_num(chain); ++i)
+        {
+            auto* candidate = sk_X509_value(chain, i);
+            if (candidate != certificate && isIssuer(candidate))
+                return candidate;
+        }
+    }
+
+    if (isIssuer(certificate))
+        return certificate;
+
+    auto* store = SSL_CTX_get_cert_store(SSL_get_SSL_CTX(ssl));
+    if (store == nullptr)
+        return nullptr;
+    auto* objects = X509_STORE_get0_objects(store);
+    if (objects == nullptr)
+        return nullptr;
+    for (int i = 0; i < sk_X509_OBJECT_num(objects); ++i)
+    {
+        auto* object = sk_X509_OBJECT_value(objects, i);
+        if (X509_OBJECT_get_type(object) != X509_LU_X509)
+            continue;
+        if (auto* candidate = X509_OBJECT_get0_X509(object); isIssuer(candidate))
+            return candidate;
+    }
+    return nullptr;
+}
+
 } // namespace
 
 int SSLSocket::rejectOcsp(const char* reason) const
 {
     m_tlsErrorDetail = String("OCSP stapling: ") + reason;
-    ERR_raise_data(ERR_LIB_SSL, ERR_R_PASSED_INVALID_ARGUMENT, "%s", m_tlsErrorDetail.c_str());
+    ERR_raise_data(ERR_LIB_SSL, SSL_R_CERTIFICATE_VERIFY_FAILED, "%s", m_tlsErrorDetail.c_str());
     return 0;
 }
 
@@ -108,7 +147,8 @@ int SSLSocket::rejectOcsp(const char* reason) const
  *
  * Runs during the handshake when requireOCSPStapling() asked the peer for an OCSP response.
  * The response is accepted only when it is successful, correctly signed by the responder and
- * states a good, current status for every certificate in the peer chain - Mosquitto's rules.
+ * contains a good, current status for the peer certificate itself. Any revoked, unknown or
+ * expired status in the response also refuses the handshake.
  */
 int SSLSocket::verifyOcspStatusCallback(SSL* ssl, void* arg)
 {
@@ -136,6 +176,9 @@ int SSLSocket::verifyOcspStatusCallback(SSL* ssl, void* arg)
     if (!basic)
         return self->rejectOcsp("no basic response");
 
+    if (OCSP_resp_count(basic.get()) <= 0)
+        return self->rejectOcsp("no status in the response");
+
     auto* chain = SSL_get_peer_cert_chain(ssl);
     if (!chain || sk_X509_num(chain) <= 0)
         return self->rejectOcsp("no peer certificates");
@@ -144,31 +187,71 @@ int SSLSocket::verifyOcspStatusCallback(SSL* ssl, void* arg)
     if (store == nullptr || OCSP_basic_verify(basic.get(), chain, store, 0) <= 0)
         return self->rejectOcsp("response signature is not trusted");
 
-    for (int i = 0; i < OCSP_resp_count(basic.get()); ++i)
-    {
-        auto* single = OCSP_resp_get0(basic.get(), i);
-        if (!single)
-            continue;
+#if OPENSSL_VERSION_NUMBER >= 0x30000000L
+    unique_ptr<X509, decltype(&X509_free)> leaf(SSL_get1_peer_certificate(ssl), X509_free);
+#else
+    unique_ptr<X509, decltype(&X509_free)> leaf(SSL_get_peer_certificate(ssl), X509_free);
+#endif
+    if (!leaf)
+        return self->rejectOcsp("no peer certificate");
 
-        int                  revokedReason = 0;
-        ASN1_GENERALIZEDTIME* revokedAt = nullptr;
-        ASN1_GENERALIZEDTIME* thisUpdate = nullptr;
-        ASN1_GENERALIZEDTIME* nextUpdate = nullptr;
-        const int certStatus = OCSP_single_get0_status(single, &revokedReason, &revokedAt, &thisUpdate, &nextUpdate);
+    auto* issuer = findIssuerCertificate(ssl, chain, leaf.get());
+    if (issuer == nullptr)
+        return self->rejectOcsp("issuer certificate not found");
+
+    using CertificateIdPtr = unique_ptr<OCSP_CERTID, decltype(&OCSP_CERTID_free)>;
+    CertificateIdPtr certificateId(OCSP_cert_to_id(nullptr, leaf.get(), issuer), OCSP_CERTID_free);
+    if (!certificateId)
+        return self->rejectOcsp("can't build certificate id");
+
+    const auto checkStatus = [self](const int certStatus, ASN1_GENERALIZEDTIME* thisUpdate,
+                                    ASN1_GENERALIZEDTIME* nextUpdate)
+    {
         switch (certStatus)
         {
             case V_OCSP_CERTSTATUS_GOOD:
                 // Five minutes' grace for a response that has only just run out, as Mosquitto allows.
                 if (!OCSP_check_validity(thisUpdate, nextUpdate, 300L, -1L))
-                    return self->rejectOcsp("response has expired");
-                break;
+                {
+                    self->rejectOcsp("response has expired");
+                    return false;
+                }
+                return true;
             case V_OCSP_CERTSTATUS_REVOKED:
-                return self->rejectOcsp("certificate is revoked");
+                self->rejectOcsp("certificate is revoked");
+                return false;
             case V_OCSP_CERTSTATUS_UNKNOWN:
-                return self->rejectOcsp("certificate status is unknown");
+                self->rejectOcsp("certificate status is unknown");
+                return false;
             default:
-                return self->rejectOcsp("certificate status is not good");
+                self->rejectOcsp("certificate status is not good");
+                return false;
         }
+    };
+
+    int                  peerStatus = 0;
+    int                  revokedReason = 0;
+    ASN1_GENERALIZEDTIME* revokedAt = nullptr;
+    ASN1_GENERALIZEDTIME* thisUpdate = nullptr;
+    ASN1_GENERALIZEDTIME* nextUpdate = nullptr;
+    if (OCSP_resp_find_status(basic.get(), certificateId.get(), &peerStatus, &revokedReason,
+                              &revokedAt, &thisUpdate, &nextUpdate) != 1)
+    {
+        return self->rejectOcsp("no status for the peer certificate");
+    }
+    if (!checkStatus(peerStatus, thisUpdate, nextUpdate))
+        return 0;
+
+    // A response covering more than one certificate must not contain a bad status for any of them.
+    for (int i = 0; i < OCSP_resp_count(basic.get()); ++i)
+    {
+        auto* single = OCSP_resp_get0(basic.get(), i);
+        if (!single)
+            continue;
+        const int certStatus = OCSP_single_get0_status(single, &revokedReason, &revokedAt,
+                                                       &thisUpdate, &nextUpdate);
+        if (!checkStatus(certStatus, thisUpdate, nextUpdate))
+            return 0;
     }
 
     return 1;
@@ -393,13 +476,13 @@ void SSLSocket::initContextAndSocket()
         if (!m_alpnProtocols.empty())
         {
             // Mosquitto's bridge_alpn carries one protocol name, never a list: the whole string
-            // is one length-prefixed wire entry, up to 254 bytes.
-            const auto length = min<size_t>(m_alpnProtocols.size(), 254);
+            // is one length-prefixed wire entry, up to 254 bytes (checked when configured).
+            const auto length = m_alpnProtocols.size();
             vector<unsigned char> wire(length + 1);
             wire[0] = static_cast<unsigned char>(length);
             memcpy(wire.data() + 1, m_alpnProtocols.c_str(), length);
             if (SSL_set_alpn_protos(m_ssl, wire.data(), static_cast<unsigned int>(wire.size())) != 0)
-                throw Exception("Can't configure TLS ALPN protocols");
+                throw Exception("Can't offer TLS ALPN protocol '" + m_alpnProtocols + "'");
         }
 
         if (m_requireOcsp && SSL_set_tlsext_status_type(m_ssl, TLSEXT_STATUSTYPE_ocsp) != 1)
@@ -422,7 +505,10 @@ void SSLSocket::setALPNProtocols(const String& protocols)
     if (fd() != INVALID_SOCKET)
         throw Exception("Can't configure ALPN protocols on an opened socket");
     if (protocols.find('\0') != String::npos)
-        throw Exception("Invalid TLS ALPN protocol string");
+        throw Exception("Invalid TLS ALPN protocol string: embedded NUL byte");
+    if (protocols.size() > 254)
+        throw Exception("Invalid TLS ALPN protocol string: " + to_string(protocols.size()) +
+                        " bytes; maximum is 254");
     m_alpnProtocols = protocols;
 }
 
@@ -642,7 +728,9 @@ String SSLSocket::sslGetErrorString(const String& function, const int32_t openSS
         return error + "System call or protocol error";
     }
 
-    String reason = String(ERR_error_string(unknownError, nullptr)) + ": " + ERR_reason_error_string(unknownError);
+    char errorText[256] {};
+    ERR_error_string_n(unknownError, errorText, sizeof(errorText));
+    String reason(errorText);
     if (!m_tlsErrorDetail.empty())
     {
         reason += " (" + m_tlsErrorDetail + ")";
