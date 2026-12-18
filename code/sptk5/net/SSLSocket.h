@@ -112,6 +112,30 @@ public:
     void configureClientVerification(const String& peerName, const String& caFile = "");
 
     /**
+     * Configure the peer host name a client connection is verified against without replacing
+     * the trust store loadKeys() set up.
+     *
+     * peerName is the DNS name or IP expected in the certificate and, for a DNS name, also the
+     * SNI name. With verifyHostName false the chain is still verified as the keys ask, but the
+     * certificate name is not checked against peerName; the name is still sent as SNI.
+     * Configure before opening.
+     */
+    void configureClientHostName(const String& peerName, bool verifyHostName = true);
+
+    /**
+     * Offer an application-layer protocol in the TLS handshake, as one length-prefixed entry
+     * the way Mosquitto's bridge_alpn does. At most 254 bytes are offered. Configure before opening.
+     */
+    void setALPNProtocols(const String& protocols);
+
+    /**
+     * Require a stapled OCSP response in the client handshake, rejecting the connection when
+     * the response is missing, invalid, expired, revoked or not good for every certificate.
+     * Uses a private context, not the shared server-context cache. Configure before opening.
+     */
+    void requireOCSPStapling(bool required = true);
+
+    /**
      * A PEM copy of the peer certificate followed by its supplied chain, or empty if absent.
      * This is not a trust decision: callers must verify the chain and its intended purpose.
      * No OpenSSL objects escape the socket lock.
@@ -272,6 +296,11 @@ private:
     bool               m_tlsOnly {false};      ///< TLS only mode.
     String             m_verifiedPeerName;     ///< Expected client peer identity.
     String             m_clientCaFile;         ///< Empty means system trust.
+    String             m_clientPeerName;       ///< Peer name and SNI for a client connection.
+    bool               m_verifyClientHostName {false}; ///< Check m_clientPeerName in the certificate.
+    String             m_alpnProtocols;        ///< ALPN protocol entry to offer; empty for none.
+    bool               m_requireOcsp {false};  ///< Require a stapled OCSP response.
+    mutable String     m_tlsErrorDetail;       ///< Why a TLS callback rejected the handshake.
 
     bool tryConnectUnlocked(const DateTime& timeoutAt);
 
@@ -288,6 +317,12 @@ private:
 
     int sslSetExtHostName() const;
     int sslPending() const;
+
+    /// Record why the OCSP status callback refused the stapled response.
+    int rejectOcsp(const char* reason) const;
+
+    /// OpenSSL client-side OCSP stapling status callback.
+    static int verifyOcspStatusCallback(SSL* ssl, void* arg);
     int sslGetErrorCode(int result) const;
 
     SslOutcome sslConnect() const;

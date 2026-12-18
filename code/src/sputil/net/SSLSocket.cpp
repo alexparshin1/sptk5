@@ -41,16 +41,138 @@
 
 // These two #includes must be after SSLContext.h, or it breaks Windows compilation
 #include <openssl/err.h>
+#include <openssl/ocsp.h>
 #include <openssl/pem.h>
 #include <openssl/x509v3.h>
 #include <sptk5/net/CachedSSLContext.h>
 
 #include "sptk5/SystemException.h"
 #include <utility>
+#ifdef _WIN32
+#include <WS2tcpip.h>
+#else
+#include <arpa/inet.h>
+#endif
 
 using namespace std;
 using namespace sptk;
 using namespace chrono;
+
+namespace {
+
+/// True when the host name is an IPv4 or IPv6 literal, which is matched as an IP SAN and is
+/// not sent as SNI.
+bool isIpAddress(const char* name)
+{
+    in_addr  address4 {};
+    in6_addr address6 {};
+    return inet_pton(AF_INET, name, &address4) == 1 || inet_pton(AF_INET6, name, &address6) == 1;
+}
+
+/// Install the peer name check on an SSL object: an IP literal must match an IP SAN, a DNS name
+/// must match a DNS SAN (or CN) and is also sent as SNI.
+void verifyPeerHostName(SSL* ssl, const char* peerName)
+{
+    auto* parameters = SSL_get0_param(ssl);
+    // OpenSSL recognizes both IPv4 and IPv6 literals; they require IP SAN matching rather
+    // than DNS matching and must not be sent as an SNI hostname.
+    if (X509_VERIFY_PARAM_set1_ip_asc(parameters, peerName) != 1)
+    {
+        ERR_clear_error();
+        X509_VERIFY_PARAM_set_hostflags(parameters, X509_CHECK_FLAG_NO_PARTIAL_WILDCARDS);
+        if (SSL_set1_host(ssl, peerName) != 1 || SSL_set_tlsext_host_name(ssl, peerName) != 1)
+            throw Exception("Can't configure TLS peer hostname verification");
+    }
+}
+
+/// Send SNI for a DNS name without installing the host name check.
+void setSniHostName(SSL* ssl, const char* peerName)
+{
+    if (isIpAddress(peerName))
+        return;
+    if (SSL_set_tlsext_host_name(ssl, peerName) != 1)
+        throw Exception("Can't set TLS SNI host name");
+}
+
+} // namespace
+
+int SSLSocket::rejectOcsp(const char* reason) const
+{
+    m_tlsErrorDetail = String("OCSP stapling: ") + reason;
+    ERR_raise_data(ERR_LIB_SSL, ERR_R_PASSED_INVALID_ARGUMENT, "%s", m_tlsErrorDetail.c_str());
+    return 0;
+}
+
+/**
+ * @brief OpenSSL's client-side OCSP stapling status callback.
+ *
+ * Runs during the handshake when requireOCSPStapling() asked the peer for an OCSP response.
+ * The response is accepted only when it is successful, correctly signed by the responder and
+ * states a good, current status for every certificate in the peer chain - Mosquitto's rules.
+ */
+int SSLSocket::verifyOcspStatusCallback(SSL* ssl, void* arg)
+{
+    auto* self = static_cast<SSLSocket*>(arg);
+    if (!self || !ssl)
+        return 0;
+
+    unsigned char* payload = nullptr;
+    const long     length = SSL_get_tlsext_status_ocsp_resp(ssl, &payload);
+    if (!payload || length <= 0)
+        return self->rejectOcsp("no response");
+
+    const unsigned char* input = payload;
+    using ResponsePtr = unique_ptr<OCSP_RESPONSE, decltype(&OCSP_RESPONSE_free)>;
+    ResponsePtr response(d2i_OCSP_RESPONSE(nullptr, &input, length), OCSP_RESPONSE_free);
+    if (!response)
+        return self->rejectOcsp("invalid response");
+
+    const int status = OCSP_response_status(response.get());
+    if (status != OCSP_RESPONSE_STATUS_SUCCESSFUL)
+        return self->rejectOcsp(OCSP_response_status_str(status));
+
+    using BasicResponsePtr = unique_ptr<OCSP_BASICRESP, decltype(&OCSP_BASICRESP_free)>;
+    BasicResponsePtr basic(OCSP_response_get1_basic(response.get()), OCSP_BASICRESP_free);
+    if (!basic)
+        return self->rejectOcsp("no basic response");
+
+    auto* chain = SSL_get_peer_cert_chain(ssl);
+    if (!chain || sk_X509_num(chain) <= 0)
+        return self->rejectOcsp("no peer certificates");
+
+    auto* store = SSL_CTX_get_cert_store(SSL_get_SSL_CTX(ssl));
+    if (store == nullptr || OCSP_basic_verify(basic.get(), chain, store, 0) <= 0)
+        return self->rejectOcsp("response signature is not trusted");
+
+    for (int i = 0; i < OCSP_resp_count(basic.get()); ++i)
+    {
+        auto* single = OCSP_resp_get0(basic.get(), i);
+        if (!single)
+            continue;
+
+        int                  revokedReason = 0;
+        ASN1_GENERALIZEDTIME* revokedAt = nullptr;
+        ASN1_GENERALIZEDTIME* thisUpdate = nullptr;
+        ASN1_GENERALIZEDTIME* nextUpdate = nullptr;
+        const int certStatus = OCSP_single_get0_status(single, &revokedReason, &revokedAt, &thisUpdate, &nextUpdate);
+        switch (certStatus)
+        {
+            case V_OCSP_CERTSTATUS_GOOD:
+                // Five minutes' grace for a response that has only just run out, as Mosquitto allows.
+                if (!OCSP_check_validity(thisUpdate, nextUpdate, 300L, -1L))
+                    return self->rejectOcsp("response has expired");
+                break;
+            case V_OCSP_CERTSTATUS_REVOKED:
+                return self->rejectOcsp("certificate is revoked");
+            case V_OCSP_CERTSTATUS_UNKNOWN:
+                return self->rejectOcsp("certificate status is unknown");
+            default:
+                return self->rejectOcsp("certificate status is not good");
+        }
+    }
+
+    return 1;
+}
 
 String SSLSocket::pskIdentity() const
 {
@@ -225,42 +347,90 @@ void SSLSocket::loadKeys(const SSLKeys& keys)
 
 void SSLSocket::initContextAndSocket()
 {
-    if (m_verifiedPeerName.empty())
+    m_tlsErrorDetail = "";
+    const bool sharedContextAllowed = m_verifiedPeerName.empty() && !m_requireOcsp;
+    if (sharedContextAllowed)
         m_sslContext = CachedSSLContext::get(m_keys, m_cipherList, m_tlsOnly);
     else
     {
-        m_sslContext = make_shared<SSLContext>(m_cipherList, true);
+        // configureClientVerification() replaces the trust store and requires a private context;
+        // an OCSP status callback belongs to the context and cannot be installed on a shared one.
+        m_sslContext = make_shared<SSLContext>(m_cipherList, !m_verifiedPeerName.empty() || m_tlsOnly);
         if (!m_keys.empty())
             m_sslContext->loadKeys(m_keys);
-        m_sslContext->configureClientTrust(m_clientCaFile);
+        if (!m_verifiedPeerName.empty())
+            m_sslContext->configureClientTrust(m_clientCaFile);
+        if (m_requireOcsp &&
+            (SSL_CTX_set_tlsext_status_cb(m_sslContext->handle(), verifyOcspStatusCallback) != 1 ||
+             SSL_CTX_set_tlsext_status_arg(m_sslContext->handle(), this) != 1))
+        {
+            throw Exception("Can't configure TLS OCSP verification: " +
+                            String(ERR_error_string(ERR_get_error(), nullptr)));
+        }
     }
 
     sslNew();
 
-    if (!m_verifiedPeerName.empty())
     {
         const scoped_lock lock(m_mutex);
-        auto* parameters = SSL_get0_param(m_ssl);
-        // OpenSSL recognizes both IPv4 and IPv6 literals; they require IP SAN matching rather
-        // than DNS matching and must not be sent as an SNI hostname.
-        if (X509_VERIFY_PARAM_set1_ip_asc(parameters, m_verifiedPeerName.c_str()) != 1)
+        if (!m_verifiedPeerName.empty())
         {
-            ERR_clear_error();
-            X509_VERIFY_PARAM_set_hostflags(parameters, X509_CHECK_FLAG_NO_PARTIAL_WILDCARDS);
-            if (SSL_set1_host(m_ssl, m_verifiedPeerName.c_str()) != 1 ||
-                SSL_set_tlsext_host_name(m_ssl, m_verifiedPeerName.c_str()) != 1)
-                throw Exception("Can't configure TLS peer hostname verification");
+            verifyPeerHostName(m_ssl, m_verifiedPeerName.c_str());
         }
-    }
+        else if (!m_clientPeerName.empty())
+        {
+            if (m_verifyClientHostName)
+                verifyPeerHostName(m_ssl, m_clientPeerName.c_str());
+            else
+                setSniHostName(m_ssl, m_clientPeerName.c_str());
+        }
+        else if (!m_sniHostName.empty())
+        {
+            if (SSL_set_tlsext_host_name(m_ssl, m_sniHostName.c_str()) != 1)
+                throw Exception("Can't set TLS SNI host name");
+        }
 
-    if (m_verifiedPeerName.empty() && !m_sniHostName.empty())
-    {
-        if (const auto result = sslSetExtHostName();
-            !result)
+        if (!m_alpnProtocols.empty())
         {
-            throwSSLError("SSL_set_tlsext_host_name", result);
+            // Mosquitto's bridge_alpn carries one protocol name, never a list: the whole string
+            // is one length-prefixed wire entry, up to 254 bytes.
+            const auto length = min<size_t>(m_alpnProtocols.size(), 254);
+            vector<unsigned char> wire(length + 1);
+            wire[0] = static_cast<unsigned char>(length);
+            memcpy(wire.data() + 1, m_alpnProtocols.c_str(), length);
+            if (SSL_set_alpn_protos(m_ssl, wire.data(), static_cast<unsigned int>(wire.size())) != 0)
+                throw Exception("Can't configure TLS ALPN protocols");
         }
+
+        if (m_requireOcsp && SSL_set_tlsext_status_type(m_ssl, TLSEXT_STATUSTYPE_ocsp) != 1)
+            throw Exception("Can't request TLS OCSP stapling");
     }
+}
+
+void SSLSocket::configureClientHostName(const String& peerName, const bool verifyHostName)
+{
+    if (fd() != INVALID_SOCKET)
+        throw Exception("Can't configure peer host name on an opened socket");
+    if (peerName.empty() || peerName.find('\0') != String::npos)
+        throw Exception("Invalid TLS peer name");
+    m_clientPeerName = peerName;
+    m_verifyClientHostName = verifyHostName;
+}
+
+void SSLSocket::setALPNProtocols(const String& protocols)
+{
+    if (fd() != INVALID_SOCKET)
+        throw Exception("Can't configure ALPN protocols on an opened socket");
+    if (protocols.find('\0') != String::npos)
+        throw Exception("Invalid TLS ALPN protocol string");
+    m_alpnProtocols = protocols;
+}
+
+void SSLSocket::requireOCSPStapling(const bool required)
+{
+    if (fd() != INVALID_SOCKET)
+        throw Exception("Can't configure OCSP stapling requirement on an opened socket");
+    m_requireOcsp = required;
 }
 
 void SSLSocket::configureClientVerification(const String& peerName, const String& caFile)
@@ -472,7 +642,20 @@ String SSLSocket::sslGetErrorString(const String& function, const int32_t openSS
         return error + "System call or protocol error";
     }
 
-    return error + ERR_error_string(unknownError, nullptr) + string(": ") + ERR_reason_error_string(unknownError);
+    String reason = String(ERR_error_string(unknownError, nullptr)) + ": " + ERR_reason_error_string(unknownError);
+    if (!m_tlsErrorDetail.empty())
+    {
+        reason += " (" + m_tlsErrorDetail + ")";
+    }
+    else if (m_ssl != nullptr && openSSLError == SSL_ERROR_SSL)
+    {
+        if (const auto verifyResult = SSL_get_verify_result(m_ssl); verifyResult != X509_V_OK)
+        {
+            reason += ": ";
+            reason += X509_verify_cert_error_string(verifyResult);
+        }
+    }
+    return error + string(reason.c_str());
 }
 
 size_t SSLSocket::getSocketBytesUnlocked() const
