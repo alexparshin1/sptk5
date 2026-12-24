@@ -370,7 +370,8 @@ private:
             descriptors.reserve(active.size());
             for (const auto& state: active)
             {
-                descriptors.push_back(pollfd {state->tls->fd(), static_cast<short>(state->wantWrite ? POLLOUT : POLLIN), 0});
+                const auto fd = state->tls ? state->tls->fd() : state->pending.socket;
+                descriptors.push_back(pollfd {fd, static_cast<short>(state->wantWrite ? POLLOUT : POLLIN), 0});
             }
 
 #ifdef _WIN32
@@ -434,18 +435,22 @@ private:
         {
             auto state = std::make_shared<Active>();
             state->pending = std::move(pending);
-            if (progress(*state) == Step::Pending)
-            {
-                active.push_back(std::move(state));
-            }
+            active.push_back(std::move(state));
         }
     }
 
     static void closeState(Active& state)
     {
+        if (state.pending.socket != INVALID_SOCKET)
+        {
+            if (!state.socket || state.socket->fd() != state.pending.socket)
+            {
+                closeSocketHandle(state.pending.socket);
+            }
+            state.pending.socket = INVALID_SOCKET;
+        }
         state.socket.reset();
         state.tls.reset();
-        state.pending.socket = INVALID_SOCKET;
     }
 
     Step progress(Active& state)
@@ -454,6 +459,15 @@ private:
         {
             try
             {
+                if (m_server.handlePreTlsConnection(state.pending.type, state.pending.socket, &state.pending.peer,
+                                                    *state.pending.listenerHost, state.pending.listenerPath))
+                {
+                    // The override owns the socket now: it either closed it or wrapped it in a
+                    // connection of its own. Never close this descriptor again.
+                    state.pending.socket = INVALID_SOCKET;
+                    return Step::Finished;
+                }
+
                 const auto keys = m_server.sslKeysForListener(*state.pending.listenerHost, state.pending.listenerPath);
                 if (!keys)
                 {

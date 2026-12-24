@@ -521,6 +521,37 @@ protected:
         return getSSLKeys();
     }
 
+    /**
+     * @brief Inspect an encrypted connection before its TLS handshake starts.
+     *
+     * Called on a handshake worker once the newly accepted socket becomes readable, before any
+     * bytes are consumed by TLS. An override may classify the first byte - for example to answer
+     * plain HTTP sent to an HTTPS listener with a redirect.
+     *
+     * Return true when the override has handled the connection and taken ownership of the socket
+     * (closed it or wrapped it). FastTCPServer then neither uses nor closes it again. Return false
+     * to leave the unread bytes untouched and let FastTCPServer perform the TLS handshake. If the
+     * override throws, the socket is still owned by FastTCPServer and is closed.
+     *
+     * @param connectionType Incoming connection type (encrypted).
+     * @param connectionSocket Accepted socket, with its first bytes still unread.
+     * @param peer Incoming connection address.
+     * @param listenerHost Listener host and port.
+     * @param listenerPath Unix-domain listener path, empty for TCP.
+     * @return true if the socket was consumed, false to continue with the TLS handshake.
+     */
+    virtual bool handlePreTlsConnection(ServerConnection::Type connectionType, SocketType connectionSocket,
+                                        const sockaddr_in* peer, const Host& listenerHost,
+                                        const std::string& listenerPath)
+    {
+        (void) connectionType;
+        (void) connectionSocket;
+        (void) peer;
+        (void) listenerHost;
+        (void) listenerPath;
+        return false;
+    }
+
 private:
     using SListener = std::shared_ptr<FastTcpServerListener>;
     using Listeners = std::vector<SListener>;
