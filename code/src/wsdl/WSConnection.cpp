@@ -370,6 +370,18 @@ void WSConnection::respondToOptions(const HttpHeaders& headers) const
     getSocket()->write(response);
 }
 
+WSSSLConnection::WSSSLConnection(FastTCPServer& server, STCPSocket connectionSocket, const sockaddr_in* addr,
+                                 WSServices& services, LogEngine& logEngine, const Options& options,
+                                 const std::shared_ptr<Thread>& workerThread)
+    : WSConnection(server, addr, services, logEngine, options, workerThread)
+{
+    // The worker thread performs blocking reads, and WSServer::tuneSocket() deliberately keeps
+    // these sockets blocking. Undo the non-blocking mode that createConnectionSocket() leaves on
+    // newly accepted and asynchronously handshaken sockets.
+    connectionSocket->blockingMode(true);
+    setSocket(std::move(connectionSocket));
+}
+
 WSSSLConnection::WSSSLConnection(FastTCPServer& server, SocketType connectionSocket, const sockaddr_in* addr,
                                  WSServices& services, LogEngine& logEngine, const Options& options,
                                  const std::shared_ptr<Thread>& workerThread)

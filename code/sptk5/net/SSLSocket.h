@@ -153,6 +153,32 @@ public:
      */
     [[nodiscard]] String pskIdentity() const;
 
+    /// Result of one non-blocking server-side TLS handshake step.
+    enum class HandshakeStatus
+    {
+        Complete,
+        WantRead,
+        WantWrite,
+        Failed
+    };
+
+    /**
+     * @brief Attach an accepted socket and prepare a non-blocking server handshake.
+     *
+     * No handshake bytes are exchanged here. The socket is put into non-blocking mode and the
+     * caller drives the handshake with continueServerHandshake() as the socket becomes readable
+     * or writable.
+     * @param socketHandle Accepted socket handle; ownership passes to this object.
+     */
+    void attachForAccept(SocketType socketHandle);
+
+    /**
+     * @brief Advance a server-side TLS handshake without waiting for I/O.
+     * @param errorMessage Receives the reason when Failed is returned.
+     * @return Complete, WantRead, WantWrite or Failed.
+     */
+    HandshakeStatus continueServerHandshake(String& errorMessage);
+
 protected:
     /**
      * @brief Reads and writes share the SSL session here, so they may not overlap.

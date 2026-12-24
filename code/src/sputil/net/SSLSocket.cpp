@@ -635,6 +635,43 @@ void SSLSocket::sslConnectUnlocked(const bool _blockingMode, const milliseconds&
     setBlockingModeUnlocked(_blockingMode);
 }
 
+void SSLSocket::attachForAccept(const SocketType socketHandle)
+{
+    initContextAndSocket();
+
+    if (getSocketFdUnlocked() != socketHandle)
+    {
+        TCPSocket::attachUnlocked(socketHandle, false);
+
+        if (const auto result = sslSetFd(socketHandle); result <= 0)
+        {
+            const auto errorCode = sslGetErrorCode(result);
+            const auto error = sslGetErrorString("SSL_accept", errorCode);
+            throw ConnectionException(error);
+        }
+    }
+    setBlockingModeUnlocked(false);
+}
+
+SSLSocket::HandshakeStatus SSLSocket::continueServerHandshake(String& errorMessage)
+{
+    const auto [result, errorCode] = sslAccept();
+    if (result > 0)
+    {
+        return HandshakeStatus::Complete;
+    }
+    if (errorCode == SSL_ERROR_WANT_READ)
+    {
+        return HandshakeStatus::WantRead;
+    }
+    if (errorCode == SSL_ERROR_WANT_WRITE)
+    {
+        return HandshakeStatus::WantWrite;
+    }
+    errorMessage = sslGetErrorString("SSL_accept", errorCode);
+    return HandshakeStatus::Failed;
+}
+
 void SSLSocket::closeUnlocked()
 {
     sslSetFd(INVALID_SOCKET);

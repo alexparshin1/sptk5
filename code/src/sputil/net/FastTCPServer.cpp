@@ -41,6 +41,7 @@
 
 #include <filesystem>
 #include <ranges>
+#include <thread>
 
 #ifndef _WIN32
 #include <netinet/tcp.h>
@@ -53,37 +54,12 @@ using namespace sptk;
 namespace {
 
 /**
- * @brief How often the waiter looks at connections that have not spoken yet.
- *
- * Short, because it also caps how long a connection deferred while the waiter is already polling
- * has to wait to be looked at. It costs 200 wake-ups a second while any connection is pending,
- * and nothing at all when none is: the waiter sleeps on a condition variable then.
- */
-constexpr int pendingPollMs = 5;
-
-/**
  * @brief How long a connection may stay open without saying anything.
  *
  * Generous: a browser opens connections before it knows whether it will use them, and closing
  * one it still means to use turns into a failed request.
  */
 constexpr auto silentConnectionTimeout = std::chrono::seconds(60);
-
-/**
- * @brief Whether the client has already sent something.
- *
- * Asked without waiting: the answer decides whether building the connection here would block.
- */
-bool hasInput(const SocketType handle)
-{
-    pollfd descriptor {handle, POLLIN, 0};
-#ifdef _WIN32
-    const auto ready = WSAPoll(&descriptor, 1, 0);
-#else
-    const auto ready = ::poll(&descriptor, 1, 0);
-#endif
-    return ready > 0 && (descriptor.revents & POLLIN) != 0;
-}
 
 /**
  * @brief Hard-close a raw socket handle for a connection that is rejected or fails to initialize.
@@ -257,7 +233,16 @@ FastTCPServer::FastTCPServer(const std::string& serverName, std::shared_ptr<LogE
         m_logger = std::make_shared<Logger>(*m_logEngine);
     }
 
-    m_pendingWaiter = JoiningThread([this] { waitForPendingConnections(); });
+    // One non-blocking handshake reactor per CPU, capped at eight: TLS handshakes used to be
+    // serialized by a single waiter thread, which held every developer stand to ~500 connects/s
+    // no matter how many listener threads were configured.
+    const auto hardwareThreads = std::thread::hardware_concurrency();
+    const auto handshakeThreads = std::max(1u, std::min(8u, hardwareThreads == 0 ? 1u : hardwareThreads));
+    m_handshakeReactors.reserve(handshakeThreads);
+    for (unsigned i = 0; i < handshakeThreads; ++i)
+    {
+        m_handshakeReactors.push_back(std::make_shared<HandshakeReactor>(*this));
+    }
 }
 
 void FastTcpServerListener::threadFunction()
@@ -300,74 +285,257 @@ FastTCPServer::~FastTCPServer()
     FastTCPServer::stop();
 }
 
-void FastTCPServer::waitForPendingConnections()
+namespace sptk {
+
+struct FastTCPServer::HandshakeReactor
 {
-    while (true)
+    struct Active
     {
-        vector<PendingConnection> waiting;
+        PendingConnection                         pending;
+        STCPSocket                                socket;
+        std::shared_ptr<SSLSocket>                tls;
+        bool                                      wantWrite {false};
+    };
+
+    explicit HandshakeReactor(FastTCPServer& server)
+        : m_server(server)
+        , m_thread([this] { run(); })
+    {
+    }
+
+    ~HandshakeReactor()
+    {
+        stop();
+    }
+
+    void enqueue(PendingConnection pending)
+    {
         {
-            unique_lock lock(m_pendingMutex);
-            m_pendingArrived.wait_for(lock, chrono::milliseconds(pendingPollMs),
-                                      [this] { return m_pendingStopping || !m_pending.empty(); });
-            if (m_pendingStopping)
-            {
-                for (const auto& pending: m_pending)
-                {
-                    closeSocketHandle(pending.socket);
-                }
-                m_pending.clear();
-                return;
-            }
-            waiting.swap(m_pending);
+            const std::scoped_lock lock(m_mutex);
+            m_incoming.push_back(std::move(pending));
         }
+        m_wake.notify_one();
+    }
 
-        if (waiting.empty())
+    void stop()
+    {
+        if (m_stopping.exchange(true))
         {
-            continue;
+            return;
         }
-
-        vector<pollfd> descriptors;
-        descriptors.reserve(waiting.size());
-        for (const auto& pending: waiting)
+        m_wake.notify_all();
+        if (m_thread.joinable())
         {
-            descriptors.push_back(pollfd {pending.socket, POLLIN, 0});
+            m_thread.join();
         }
-
-#ifdef _WIN32
-        (void) WSAPoll(descriptors.data(), static_cast<ULONG>(descriptors.size()), pendingPollMs);
-#else
-        (void) ::poll(descriptors.data(), descriptors.size(), pendingPollMs);
-#endif
-
-        const auto                now = chrono::steady_clock::now();
-        vector<PendingConnection> stillWaiting;
-        for (size_t index = 0; index < waiting.size(); ++index)
+        std::vector<PendingConnection> left;
         {
-            const auto& pending = waiting[index];
-            if (descriptors[index].revents != 0)
-            {
-                // Spoken, or gone: a connection the client closed polls readable and then reads
-                // nothing, and building it fails and closes it, which is the right end for it.
-                buildConnection(pending.type, pending.socket, pending.peer, *pending.listenerHost, pending.listenerPath);
-            }
-            else if (pending.deadline <= now)
-            {
-                // Held open and never used, so that the list cannot grow without bound.
-                closeSocketHandle(pending.socket);
-            }
-            else
-            {
-                stillWaiting.push_back(pending);
-            }
+            const std::scoped_lock lock(m_mutex);
+            left.swap(m_incoming);
         }
-
-        if (!stillWaiting.empty())
+        for (const auto& pending: left)
         {
-            const scoped_lock lock(m_pendingMutex);
-            m_pending.insert(m_pending.end(), stillWaiting.begin(), stillWaiting.end());
+            closeSocketHandle(pending.socket);
         }
     }
-}
+
+private:
+    enum class Step
+    {
+        Pending,
+        Finished
+    };
+
+    void run()
+    {
+        std::vector<std::shared_ptr<Active>> active;
+        while (!m_stopping.load())
+        {
+            drain(active);
+
+            if (active.empty())
+            {
+                std::unique_lock lock(m_mutex);
+                if (!m_stopping.load() && m_incoming.empty())
+                {
+                    m_wake.wait_for(lock, std::chrono::milliseconds(2), [this]
+                    {
+                        return m_stopping.load() || !m_incoming.empty();
+                    });
+                }
+                continue;
+            }
+
+            std::vector<pollfd>                 descriptors;
+            descriptors.reserve(active.size());
+            for (const auto& state: active)
+            {
+                descriptors.push_back(pollfd {state->tls->fd(), static_cast<short>(state->wantWrite ? POLLOUT : POLLIN), 0});
+            }
+
+#ifdef _WIN32
+            const auto ready = WSAPoll(descriptors.data(), static_cast<ULONG>(descriptors.size()), 2);
+#else
+            const auto ready = ::poll(descriptors.data(), descriptors.size(), 2);
+#endif
+            if (ready < 0)
+            {
+                continue;
+            }
+
+            const auto                 now = std::chrono::steady_clock::now();
+            std::vector<std::shared_ptr<Active>> kept;
+            kept.reserve(active.size());
+            for (size_t i = 0; i < active.size(); ++i)
+            {
+                auto& state = active[i];
+                const auto revents = descriptors[i].revents;
+                if (now >= state->pending.deadline)
+                {
+                    closeState(*state);
+                    continue;
+                }
+                if (ready > 0 && revents != 0)
+                {
+                    const auto result = progress(*state);
+                    if (result == Step::Finished)
+                    {
+                        continue;
+                    }
+                    if (revents & (POLLERR | POLLHUP | POLLNVAL))
+                    {
+                        // A pending TLS handshake on a dead socket will never progress; one more
+                        // attempt above was enough to let it report its real error.
+                        closeState(*state);
+                        continue;
+                    }
+                }
+                kept.push_back(std::move(state));
+            }
+            active.swap(kept);
+        }
+
+        // The thread is stopping: close remaining handshakes and queued raw sockets.
+        for (auto& state: active)
+        {
+            closeState(*state);
+        }
+        active.clear();
+    }
+
+    void drain(std::vector<std::shared_ptr<Active>>& active)
+    {
+        std::vector<PendingConnection> incoming;
+        {
+            const std::scoped_lock lock(m_mutex);
+            incoming.swap(m_incoming);
+        }
+        for (auto& pending: incoming)
+        {
+            auto state = std::make_shared<Active>();
+            state->pending = std::move(pending);
+            if (progress(*state) == Step::Pending)
+            {
+                active.push_back(std::move(state));
+            }
+        }
+    }
+
+    static void closeState(Active& state)
+    {
+        state.socket.reset();
+        state.tls.reset();
+        state.pending.socket = INVALID_SOCKET;
+    }
+
+    Step progress(Active& state)
+    {
+        if (!state.tls)
+        {
+            try
+            {
+                const auto keys = m_server.sslKeysForListener(*state.pending.listenerHost, state.pending.listenerPath);
+                if (!keys)
+                {
+                    throw Exception("SSL connection can't be created as no SSL keys are given");
+                }
+                const auto tlsSocket = std::make_shared<SSLSocket>();
+                state.socket = tlsSocket;
+                tlsSocket->loadKeys(*keys);
+                tlsSocket->attachForAccept(state.pending.socket);
+                state.pending.socket = INVALID_SOCKET;
+                state.tls = tlsSocket;
+            }
+            catch (const std::exception& error)
+            {
+                if (state.pending.socket != INVALID_SOCKET)
+                {
+                    if (!state.socket || state.socket->fd() != state.pending.socket)
+                    {
+                        closeSocketHandle(state.pending.socket);
+                    }
+                    state.pending.socket = INVALID_SOCKET;
+                }
+                m_server.log(LogPriority::Error, String(error.what()));
+                closeState(state);
+                return Step::Finished;
+            }
+        }
+
+        String errorMessage;
+        switch (state.tls->continueServerHandshake(errorMessage))
+        {
+            using enum SSLSocket::HandshakeStatus;
+            case Complete:
+            {
+                const auto fd = state.socket->fd();
+                {
+                    const std::scoped_lock lock(m_server.m_handshakenMutex);
+                    m_server.m_handshakenSockets[fd] = state.socket;
+                }
+                state.socket.reset();
+                state.tls.reset();
+                state.pending.socket = INVALID_SOCKET;
+                try
+                {
+                    m_server.buildConnection(state.pending.type, fd, state.pending.peer,
+                                             *state.pending.listenerHost, state.pending.listenerPath);
+                }
+                catch (...)
+                {
+                    const std::scoped_lock lock(m_server.m_handshakenMutex);
+                    m_server.m_handshakenSockets.erase(fd);
+                    throw;
+                }
+                // If createConnection() did not call createConnectionSocket(), the handshaken
+                // socket is still here and is closed when the map entry is erased.
+                const std::scoped_lock lock(m_server.m_handshakenMutex);
+                m_server.m_handshakenSockets.erase(fd);
+                return Step::Finished;
+            }
+            case WantRead:
+                state.wantWrite = false;
+                return Step::Pending;
+            case WantWrite:
+                state.wantWrite = true;
+                return Step::Pending;
+            case Failed:
+                m_server.log(LogPriority::Error, errorMessage);
+                closeState(state);
+                return Step::Finished;
+        }
+        return Step::Finished;
+    }
+
+    FastTCPServer&                 m_server;
+    std::mutex                     m_mutex;
+    std::condition_variable        m_wake;
+    std::vector<PendingConnection> m_incoming;
+    std::atomic_bool               m_stopping {false};
+    std::thread                    m_thread;
+};
+
+} // namespace sptk
 
 void FastTCPServer::start()
 {
@@ -390,13 +558,6 @@ void FastTCPServer::start()
 
 void FastTCPServer::stop()
 {
-    {
-        const scoped_lock lock(m_pendingMutex);
-        m_pendingStopping = true;
-    }
-    m_pendingArrived.notify_all();
-    m_pendingWaiter.join();
-
     {
         const scoped_lock lock(m_mutex);
         // All asked first, then all waited for, so the listeners' threads wind down together.
@@ -431,6 +592,15 @@ void FastTCPServer::stop()
         m_listeners.clear();
         m_unixListeners.clear();
     }
+
+    for (const auto& reactor: m_handshakeReactors)
+    {
+        if (reactor)
+        {
+            reactor->stop();
+        }
+    }
+    m_handshakeReactors.clear();
 
     closeAllConnections();
 }
@@ -596,6 +766,19 @@ shared_ptr<SSLKeys> FastTCPServer::getSSLKeys() const
     return m_keys;
 }
 
+STCPSocket FastTCPServer::takeHandshakenSocket(const SocketType connectionSocket) const
+{
+    const std::scoped_lock lock(m_handshakenMutex);
+    const auto             iterator = m_handshakenSockets.find(connectionSocket);
+    if (iterator == m_handshakenSockets.end())
+    {
+        return {};
+    }
+    auto socket = std::move(iterator->second);
+    m_handshakenSockets.erase(iterator);
+    return socket;
+}
+
 STCPSocket FastTCPServer::createConnectionSocket(const ServerConnection::Type connectionType, const SocketType connectionSocket) const
 {
     return createConnectionSocket(connectionType, connectionSocket, getSSLKeys());
@@ -610,6 +793,10 @@ STCPSocket FastTCPServer::createConnectionSocket(const ServerConnection::Type co
     {
         if (ServerConnection::isEncrypted(connectionType))
         {
+            if (auto handshaken = takeHandshakenSocket(connectionSocket))
+            {
+                return handshaken;
+            }
             const auto sslSocket = make_shared<SSLSocket>();
             socket = sslSocket;
             if (!keys)
@@ -659,18 +846,20 @@ void FastTCPServer::acceptIncoming(const ServerConnection::Type connectionType, 
         return;
     }
 
-    // Encrypted, and nothing sent yet: building it would run the TLS handshake on this thread,
-    // which is the listener's accept loop, and a client that says nothing would hold it there.
-    // Handed to the waiter instead. Unencrypted connections are built here as they always were -
-    // there is no handshake to block on, and this is the path that has to stay quick.
-    if (ServerConnection::isEncrypted(connectionType) && !hasInput(connectionFD))
+    // An encrypted connection is handed to a non-blocking handshake reactor. Running the TLS
+    // handshake on the listener thread would let one silent client hold every accept on that
+    // listener; running all of them on one waiter thread serialized the handshakes themselves.
+    if (ServerConnection::isEncrypted(connectionType))
     {
+        if (m_handshakeReactors.empty())
         {
-            const scoped_lock lock(m_pendingMutex);
-            m_pending.push_back({connectionType, connectionFD, peer, std::make_shared<Host>(listenerHost), listenerPath,
-                                 chrono::steady_clock::now() + silentConnectionTimeout});
+            closeSocketHandle(connectionFD);
+            return;
         }
-        m_pendingArrived.notify_one();
+        const auto index = m_nextHandshakeReactor.fetch_add(1, std::memory_order_relaxed) % m_handshakeReactors.size();
+        m_handshakeReactors[index]->enqueue(PendingConnection{connectionType, connectionFD, peer,
+                                                              std::make_shared<Host>(listenerHost), listenerPath,
+                                                              chrono::steady_clock::now() + silentConnectionTimeout});
         return;
     }
 

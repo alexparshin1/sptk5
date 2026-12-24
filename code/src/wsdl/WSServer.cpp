@@ -76,8 +76,9 @@ shared_ptr<ServerConnection> WSServer::createConnection(ServerConnection::Type c
 
     auto assignedThread = nextThread();
 
-    auto connection = make_shared<WSSSLConnection>(*this, connectionSocket, peer, m_services,
-                                                   m_logger.destination(), m_options, assignedThread);
+    const auto socket = createConnectionSocket(connectionType, connectionSocket);
+    auto       connection = make_shared<WSSSLConnection>(*this, socket, peer, m_services,
+                                                         m_logger.destination(), m_options, assignedThread);
     if (connection->isHangup())
     {
         // Connection hung up during setup: drop it (its socket is closed by the destructor).

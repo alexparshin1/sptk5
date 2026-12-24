@@ -171,6 +171,19 @@ public:
                     LogEngine& logEngine, const Options& options, const std::shared_ptr<Thread>& workerThread);
 
     /**
+     * @brief Constructor for a socket already prepared by FastTCPServer.
+     * @param server            TCP server.
+     * @param connectionSocket  Accepted connection socket, including an asynchronously handshaken TLS socket.
+     * @param addr              Incoming connection info.
+     * @param services          Registered services to process incoming connection.
+     * @param logEngine         Log engine.
+     * @param options           Connection options.
+     * @param workerThread      Worker thread.
+     */
+    WSSSLConnection(FastTCPServer& server, STCPSocket connectionSocket, const sockaddr_in* addr, WSServices& services,
+                    LogEngine& logEngine, const Options& options, const std::shared_ptr<Thread>& workerThread);
+
+    /**
      * @brief Destructor.
      */
     ~WSSSLConnection() override = default;

@@ -48,6 +48,7 @@
 #include <sptk5/threads/JoiningThread.h>
 #include <sptk5/threads/Thread.h>
 
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <map>
@@ -509,6 +510,17 @@ protected:
     STCPSocket createConnectionSocket(ServerConnection::Type connectionType, SocketType connectionSocket,
                                       const std::shared_ptr<SSLKeys>& keys) const;
 
+    /**
+     * @brief Resolve the TLS key set for an accepted encrypted connection.
+     *
+     * The default uses the server's global keys. Servers with per-listener certificates override
+     * this to select the listener's material before the non-blocking handshake starts.
+     */
+    virtual std::shared_ptr<SSLKeys> sslKeysForListener(const Host& /*listenerHost*/, const std::string& /*listenerPath*/)
+    {
+        return getSSLKeys();
+    }
+
 private:
     using SListener = std::shared_ptr<FastTcpServerListener>;
     using Listeners = std::vector<SListener>;
@@ -545,37 +557,23 @@ private:
         std::chrono::steady_clock::time_point deadline; ///< When to give up on it and close it.
     };
 
-    std::mutex                     m_pendingMutex;     ///< Guards the list below.
-    std::condition_variable        m_pendingArrived;   ///< Wakes the waiter when work appears.
-    std::vector<PendingConnection> m_pending;          ///< Accepted, waiting to say something.
-    bool                           m_pendingStopping {false}; ///< Set by stop().
+    struct HandshakeReactor;
 
     /**
      * @brief Build the connection and give it to the reactor.
-     *
-     * What acceptIncoming() used to do inline, and what the waiter thread does for a connection
-     * that kept it waiting.
      */
     void buildConnection(ServerConnection::Type connectionType, SocketType connectionFD, const sockaddr_in& peer,
                          const Host& listenerHost, const std::string& listenerPath);
 
-    /**
-     * @brief Wait for encrypted connections to say something, off the listener thread.
-     *
-     * Building an encrypted connection performs the TLS handshake in the calling thread. Done
-     * where the connection is accepted, that is the listener thread, and a client that connects
-     * and then says nothing holds it there - so one idle socket could stop a server accepting
-     * anything at all. Waiting happens here instead.
-     */
-    void waitForPendingConnections();
+    /// Handshaken sockets waiting for createConnectionSocket() to pick them up, keyed by fd.
+    mutable std::mutex                  m_handshakenMutex;
+    mutable std::unordered_map<SocketType, STCPSocket> m_handshakenSockets;
 
-    /**
-     * @brief The thread running waitForPendingConnections().
-     *
-     * Last, deliberately: members are destroyed in reverse order, so it is joined while the
-     * mutex, the condition variable and the list it works on still exist.
-     */
-    JoiningThread m_pendingWaiter;
+    STCPSocket takeHandshakenSocket(SocketType connectionSocket) const;
+
+    /// Non-blocking TLS handshake workers. Each owns a queue and polls its sockets for readiness.
+    std::vector<std::shared_ptr<HandshakeReactor>> m_handshakeReactors;
+    std::atomic<size_t>                            m_nextHandshakeReactor {0};
 };
 
 /**
