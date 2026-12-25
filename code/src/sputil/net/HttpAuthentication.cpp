@@ -42,7 +42,13 @@ using namespace std;
 using namespace sptk;
 
 HttpAuthentication::HttpAuthentication(String authenticationHeader)
+    : HttpAuthentication(std::move(authenticationHeader), {})
+{
+}
+
+HttpAuthentication::HttpAuthentication(String authenticationHeader, String remoteAddress)
     : m_authenticationHeader(std::move(authenticationHeader))
+    , m_remoteAddress(std::move(remoteAddress))
 {
 }
 
@@ -66,6 +72,11 @@ xdoc::SNode HttpAuthentication::getData()
 String HttpAuthentication::getHeader() const
 {
     return m_authenticationHeader;
+}
+
+String HttpAuthentication::remoteAddress() const
+{
+    return m_remoteAddress;
 }
 
 void HttpAuthentication::parse()

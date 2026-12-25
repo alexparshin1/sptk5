@@ -60,9 +60,14 @@ static const String jwtEncryptionKey256("012345678901234567890123456789XY");
 namespace sptk {
 
 shared_ptr<HttpConnect::Authorization> TestWebService::jwtAuthorization;
+String                                  TestWebService::lastRemoteAddress;
+HttpAuthentication::Type                TestWebService::lastAuthenticationType {HttpAuthentication::Type::UNDEFINED};
 
-void TestWebService::Hello(const CHello& input, CHelloResponse& output, HttpAuthentication*)
+void TestWebService::Hello(const CHello& input, CHelloResponse& output, HttpAuthentication* authentication)
 {
+    lastRemoteAddress = authentication ? authentication->remoteAddress() : String();
+    lastAuthenticationType = authentication ? authentication->type() : HttpAuthentication::Type::UNDEFINED;
+
     if (input.m_action.asString() != "view")
     {
         throw Exception("Invalid action: expecting 'view'");
@@ -120,7 +125,7 @@ void TestWebService::AccountBalance(const CAccountBalance& input, CAccountBalanc
                                     sptk::HttpAuthentication* authentication)
 {
     static constexpr double testAmount = 12345.67;
-    if (authentication == nullptr)
+    if (authentication == nullptr || authentication->type() != HttpAuthentication::Type::BEARER)
     {
         throw Exception("Not authenticated");
     }
@@ -274,7 +279,8 @@ shared_ptr<TestListener> createTestListener(bool encrypted)
  * If gzip-encoding is allowed, it is used for messages bigger than 255 bytes.
  * @param methodNames           WS methods to be executed
  */
-static void request_listener_test(const Strings& methodNames, DataFormat dataFormat, bool encrypted = false)
+static void request_listener_test(const Strings& methodNames, DataFormat dataFormat, bool encrypted = false,
+                                  const String& remoteIp = "")
 {
     static shared_ptr<TestListener> tcpTestListener;
     static shared_ptr<TestListener> sslTestListener;
@@ -319,6 +325,10 @@ static void request_listener_test(const Strings& methodNames, DataFormat dataFor
             const HttpParams httpParams {{"action", "view"}};
             Buffer           requestResponse;
             httpClient.requestHeaders()["Content-Type"] = "application/" + serviceType;
+            if (!remoteIp.empty())
+            {
+                httpClient.requestHeaders()["Remote-Ip"] = remoteIp;
+            }
             const int statusCode = httpClient.cmd_post("/" + methodName, httpParams, sendRequestBuffer,
                                                        requestResponse, {"gzip"},
                                                        TestWebService::jwtAuthorization.get());
@@ -338,6 +348,11 @@ static void request_listener_test(const Strings& methodNames, DataFormat dataFor
                     // Just check some fields
                     EXPECT_DOUBLE_EQ(responseNode->getNumber("height"), 6.5);
                     EXPECT_DOUBLE_EQ(responseNode->getNumber("vacation_days"), 21);
+                    // A request without Authorization still gets an authentication object carrying
+                    // the peer address; a loopback peer's Remote-Ip header replaces it.
+                    EXPECT_STREQ(TestWebService::lastRemoteAddress.c_str(),
+                                 remoteIp.empty() ? "127.0.0.1" : remoteIp.c_str());
+                    EXPECT_TRUE(TestWebService::lastAuthenticationType == HttpAuthentication::Type::EMPTY);
                 }
                 else if (methodName == "Login")
                 {
@@ -377,6 +392,11 @@ TEST(TestWebServiceTests, Hello_HTTP)
     {
         request_listener_test({"Hello"}, dataType, false);
     }
+}
+
+TEST(TestWebServiceTests, Hello_HTTP_RemoteIpHeaderFromLoopback)
+{
+    request_listener_test({"Hello"}, DataFormat::JSON, false, "203.0.113.9");
 }
 
 /**

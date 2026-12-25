@@ -45,6 +45,8 @@ class TestWebService : public test_service::CTestServiceBase
 {
 public:
     static std::shared_ptr<HttpConnect::Authorization> jwtAuthorization;
+    static String                                      lastRemoteAddress;
+    static HttpAuthentication::Type                    lastAuthenticationType;
 
     void Hello(const test_service::CHello& input, test_service::CHelloResponse& output, sptk::HttpAuthentication* authentication) override;
 

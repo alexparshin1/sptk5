@@ -57,17 +57,18 @@ class SP_EXPORT WSWebServiceProtocol : public BaseWebServiceProtocol
 public:
     /**
      * Constructor
-     * @param httpReader        Connection socket
+     * @param httpReader        HTTP reader with the request headers and socket
      * @param url               Method URL
-     * @param headers           Connection HTTP headers
-     * @param service           Services that handle request
+     * @param services          Services that handle request
      * @param host              Listener's hostname
-     * @param port              Listener's port
      * @param allowCORS         Allow CORS
      * @param keepAlive         Keep alive
+     * @param suppressHttpStatus If true, then HTTP status is 202 Accepted even if HttpException raised
+     * @param remoteAddress     Client network address the request arrived from
      */
     WSWebServiceProtocol(HttpReader& httpReader, const URL& url, WSServices& services,
-                         Host host, bool allowCORS, bool keepAlive, bool suppressHttpStatus);
+                         Host host, bool allowCORS, bool keepAlive, bool suppressHttpStatus,
+                         String remoteAddress = "");
 
     /*
      * Process method
@@ -88,6 +89,7 @@ private:
     bool        m_allowCORS;          ///< Allow CORS?
     bool        m_keepAlive;          ///< Allow keep-alive connections
     bool        m_suppressHttpStatus; ///< If true, then HTTP status is 202 Accepted even if HttpException raised
+    String      m_remoteAddress;      ///< Client network address the request arrived from
     LogDetails  m_logDetails;         ///< Log details
 };
 

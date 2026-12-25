@@ -50,6 +50,9 @@ namespace sptk {
  * Authentication header of HTTP request.
  * Only Basic and Bearer authentication types are currently supported.
  * The data is parsed upon the first getData() call.
+ *
+ * A request without an Authorization header still has an instance with type EMPTY, so a service
+ * handler can read the client's address (remoteAddress()) for that request as well.
  */
 class SP_EXPORT HttpAuthentication
 {
@@ -76,6 +79,13 @@ public:
     explicit HttpAuthentication(String authenticationHeader);
 
     /**
+     * @brief Constructor.
+     * @param authenticationHeader  Authentication HTTP header content.
+     * @param remoteAddress         Client network address the request arrived from; empty when unknown.
+     */
+    HttpAuthentication(String authenticationHeader, String remoteAddress);
+
+    /**
      * @brief Copy constructor.
      * @param other                 Another authentication HTTP header.
      */
@@ -86,6 +96,12 @@ public:
      * @return authentication data.
      */
     [[nodiscard]] String getHeader() const;
+
+    /**
+     * @brief Get the client network address the request arrived from.
+     * @return client address, or empty when the request did not carry one.
+     */
+    [[nodiscard]] String remoteAddress() const;
 
     /**
      * @brief Get decoded authentication data (username and password, or JWT).
@@ -101,6 +117,7 @@ public:
 private:
     Type                 m_type {Type::UNDEFINED}; ///< Authentication data type.
     String               m_authenticationHeader;   ///< Authentication data.
+    String               m_remoteAddress;          ///< Client network address, or empty when unknown.
     std::shared_ptr<JWT> m_jwtData;                ///< JWT token, if the type is BEARER.
     xdoc::SDocument      m_userData;               ///< Decoded user data.
 

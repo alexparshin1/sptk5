@@ -165,7 +165,8 @@ void WSConnection::processSingleConnection() const
     }
 
     WSWebServiceProtocol protocol(httpReader, url, m_services, hosts[0],
-                                  m_options.allowCors, m_options.keepAlive, m_options.suppressHttpStatus);
+                                  m_options.allowCors, m_options.keepAlive, m_options.suppressHttpStatus,
+                                  clientAddress(httpReader));
 
     auto requestInfo = protocol.process();
 
@@ -213,6 +214,18 @@ void WSConnection::run()
     return m_workerThread;
 }
 
+String WSConnection::clientAddress(const HttpReader& httpReader) const
+{
+    auto remoteIp = address();
+
+    if (const auto remoteIpHeader = httpReader.httpHeader("Remote-Ip");
+        remoteIp == "127.0.0.1" && !remoteIpHeader.empty())
+    {
+        remoteIp = remoteIpHeader;
+    }
+    return remoteIp;
+}
+
 void WSConnection::logConnectionDetails(const Stopwatch& requestStopwatch, const HttpReader& httpReader,
                                         const RequestInfo& requestInfo) const
 {
@@ -223,14 +236,7 @@ void WSConnection::logConnectionDetails(const Stopwatch& requestStopwatch, const
 
         if (m_options.logDetails.has(LogDetails::MessageDetail::SOURCE_IP))
         {
-            auto remoteIp = address();
-
-            if (const auto remoteIpHeader = httpReader.httpHeader("Remote-Ip");
-                remoteIp == "127.0.0.1" && !remoteIpHeader.empty())
-            {
-                remoteIp = remoteIpHeader;
-            }
-            logMessage << "[" << remoteIp << "] ";
+            logMessage << "[" << clientAddress(httpReader) << "] ";
         }
 
         if (m_options.logDetails.has(LogDetails::MessageDetail::REQUEST_NAME))

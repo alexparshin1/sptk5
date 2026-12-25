@@ -45,13 +45,14 @@ using namespace sptk;
 
 WSWebServiceProtocol::WSWebServiceProtocol(HttpReader& httpReader, const URL& url, WSServices& services,
                                            Host host, bool allowCORS, bool keepAlive,
-                                           bool suppressHttpStatus)
+                                           bool suppressHttpStatus, String remoteAddress)
     : BaseWebServiceProtocol(httpReader.socket(), httpReader.getHttpHeaders(), services, url)
     , m_httpReader(httpReader)
     , m_host(std::move(host))
     , m_allowCORS(allowCORS)
     , m_keepAlive(keepAlive)
     , m_suppressHttpStatus(suppressHttpStatus)
+    , m_remoteAddress(std::move(remoteAddress))
 {
 }
 
@@ -314,18 +315,13 @@ RequestInfo WSWebServiceProtocol::process()
 
 shared_ptr<HttpAuthentication> WSWebServiceProtocol::getAuthentication()
 {
-    shared_ptr<HttpAuthentication> authentication;
-
-    if (const auto itor = headers().find("authorization");
-        itor != headers().end())
+    String authenticationHeader;
+    if (const auto itor = headers().find("authorization"); itor != headers().end())
     {
-        const String value(itor->second);
-        authentication = make_shared<HttpAuthentication>(value);
-        if (authentication->type() == HttpAuthentication::Type::UNDEFINED)
-        {
-            authentication.reset();
-        }
+        authenticationHeader = itor->second;
     }
 
+    auto authentication = make_shared<HttpAuthentication>(std::move(authenticationHeader), m_remoteAddress);
+    static_cast<void>(authentication->type());
     return authentication;
 }

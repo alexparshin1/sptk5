@@ -108,6 +108,22 @@ TEST(HttpAuthenticationTests,emptyHeaderIsTypeEmpty)
     EXPECT_TRUE(auth != nullptr);
 }
 
+TEST(HttpAuthenticationTests,remoteAddressIsCarriedByHeaderForms)
+{
+    HttpAuthentication emptyHeader("", "203.0.113.9");
+    EXPECT_TRUE(emptyHeader.type() == HttpAuthentication::Type::EMPTY);
+    EXPECT_STREQ(emptyHeader.remoteAddress().c_str(), "203.0.113.9");
+
+    HttpAuthentication basic("Basic QWxhZGRpbjpPcGVuU2VzYW1l", "198.51.100.7");
+    EXPECT_TRUE(basic.type() == HttpAuthentication::Type::BASIC);
+    EXPECT_STREQ(basic.remoteAddress().c_str(), "198.51.100.7");
+
+    HttpAuthentication copy(emptyHeader);
+    EXPECT_STREQ(copy.remoteAddress().c_str(), "203.0.113.9");
+    EXPECT_STREQ(copy.getHeader().c_str(), emptyHeader.getHeader().c_str());
+    EXPECT_STREQ(HttpAuthentication("").remoteAddress().c_str(), "");
+}
+
 TEST(HttpAuthenticationTests,bearerIsCaseInsensitive)
 {
     const auto         token = makeJWT();

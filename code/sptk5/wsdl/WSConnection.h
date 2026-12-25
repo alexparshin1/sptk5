@@ -144,6 +144,9 @@ private:
 
     bool handleHttpProtocol(const String& requestType, URL& url, String& protocolName, const HttpHeaders& headers) const;
 
+    /// The accepted peer address, or the loopback proxy's Remote-Ip header value when that peer is local.
+    String clientAddress(const HttpReader& httpReader) const;
+
     void logConnectionDetails(const Stopwatch& requestStopWatch, const HttpReader& httpReader,
                               const RequestInfo& requestInfo) const;
 

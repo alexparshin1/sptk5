@@ -150,7 +150,8 @@ public:
      * The processing results are stored in the same request.
      * @param xmlContent        Incoming request and outgoing response in XML format.
      * @param jsonContent       Incoming request and outgoing response in JSON format.
-     * @param authentication    Request authentication object.
+     * @param authentication    Request authentication object; the web service protocol always
+     *                          passes one, with type EMPTY when there was no Authorization header.
      * @param requestName       Request name.
      */
     void processRequest(const xdoc::SNode& xmlContent, const xdoc::SNode& jsonContent,
