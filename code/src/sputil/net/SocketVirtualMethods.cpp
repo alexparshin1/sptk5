@@ -122,8 +122,10 @@ void SocketVirtualMethods::openAddressUnlocked(const sockaddr_in& addr, const Op
                     switch (getSocketError())
                     {
                         case ENETUNREACH:
+                            closeUnlocked();
                             throw Exception("Network unreachable");
                         case ECONNREFUSED:
+                            closeUnlocked();
                             throw Exception("Connection refused");
                         default:
                             break;
@@ -132,53 +134,82 @@ void SocketVirtualMethods::openAddressUnlocked(const sockaddr_in& addr, const Op
                 try
                 {
 #ifdef _WIN32
-                    // Windows processes non-blocking connect completion lazily: the blocking
-                    // poll wake-up and the SO_ERROR query both stall for 1-2 system timer
-                    // ticks (8-25ms measured on loopback) while the completion "settles",
-                    // even though a zero-timeout WSAPoll sees the established state within
-                    // microseconds and the socket is immediately usable. Probe the state
-                    // directly and skip the SO_ERROR query on a clean success: SO_ERROR is
-                    // only needed when the probe reports an error condition (a refused
-                    // connect raises POLLWRNORM together with POLLERR|POLLHUP), and by then
-                    // it no longer stalls.
-                    auto cleanConnectSeen = false;
+                    // Windows can report POLLWRNORM before the non-blocking connect is complete;
+                    // setsockopt() on a connection still in flight then fails with WSAEINVAL (seen
+                    // as "Connection is closed" while the error was read with GetLastError). The
+                    // SO_CONNECT_TIME option says -1 until the connection is established and
+                    // answers in microseconds on success, unlike SO_ERROR which stalls for 1-2
+                    // system timer ticks (8-25ms) after a completed connect. Ask SO_ERROR only
+                    // while SO_CONNECT_TIME still says -1, to tell a failed connect from a pending
+                    // one and let a pending one wait for the completion.
+                    constexpr int socketConnectTimeOption = 0x700C; // SO_CONNECT_TIME
+                    const auto deadline = chrono::steady_clock::now() + timeout;
+                    auto connected = false;
+                    while (!connected)
                     {
                         WSAPOLLFD connectPoll {};
                         connectPoll.fd = m_socketFd;
                         connectPoll.events = POLLWRNORM;
-                        for (const auto spinDeadline = chrono::steady_clock::now() + min(timeout, chrono::milliseconds(2));
-                             chrono::steady_clock::now() < spinDeadline;)
+
+                        // Tight spin for the first 2 ms keeps a fast local connection free of the
+                        // timer-tick wake-up WSAPoll adds once it has to wait.
+                        const auto spinUntil = min(deadline, chrono::steady_clock::now() + chrono::milliseconds(2));
+                        int pollResult = 0;
+                        for (;;)
                         {
                             connectPoll.revents = 0;
-                            if (WSAPoll(&connectPoll, 1, 0) > 0 && connectPoll.revents != 0)
+                            pollResult = WSAPoll(&connectPoll, 1, 0);
+                            if (pollResult == SOCKET_ERROR)
+                            {
+                                throwSocketError("WSAPoll error");
+                            }
+                            if (pollResult > 0 && connectPoll.revents != 0)
+                            {
+                                break;
+                            }
+                            if (chrono::steady_clock::now() >= spinUntil)
                             {
                                 break;
                             }
                             this_thread::yield();
                         }
 
-                        if (connectPoll.revents == 0)
+                        if (pollResult == 0 || connectPoll.revents == 0)
                         {
-                            // Slow (remote) connect: fall back to the blocking wait. By the
-                            // time it wakes, the completion has settled and SO_ERROR is cheap.
-                            if (!readyToWriteUnlocked(timeout))
+                            const auto remaining = duration_cast<chrono::milliseconds>(deadline - chrono::steady_clock::now());
+                            if (remaining.count() <= 0)
+                            {
+                                throw Exception("Connection timeout");
+                            }
+                            connectPoll.revents = 0;
+                            pollResult = WSAPoll(&connectPoll, 1, static_cast<int>(remaining.count()));
+                            if (pollResult == SOCKET_ERROR)
+                            {
+                                throwSocketError("WSAPoll error");
+                            }
+                            if (pollResult == 0)
                             {
                                 throw Exception("Connection timeout");
                             }
                         }
-                        else
+
+                        int connectTime = -1;
+                        getOptionUnlocked(SOL_SOCKET, socketConnectTimeOption, connectTime);
+                        if (connectTime != -1)
                         {
-                            cleanConnectSeen = (connectPoll.revents & POLLWRNORM) != 0 &&
-                                               (connectPoll.revents & (POLLERR | POLLHUP)) == 0;
+                            connected = true;
+                            break;
                         }
-                    }
-                    if (!cleanConnectSeen)
-                    {
                         getOptionUnlocked(SOL_SOCKET, SO_ERROR, result);
                         if (result != 0)
                         {
                             throwSocketError("Can't connect");
                         }
+                        if (chrono::steady_clock::now() >= deadline)
+                        {
+                            throw Exception("Connection timeout");
+                        }
+                        this_thread::sleep_for(chrono::milliseconds(1));
                     }
 #else
                     if (!readyToWriteUnlocked(timeout))
@@ -972,7 +1003,7 @@ int32_t SocketVirtualMethods::getProtocolUnlocked() const
 int getSocketError(int nativeErrorCode)
 {
 #ifdef _WIN32
-    switch (nativeErrorCode == -1 ? GetLastError() : nativeErrorCode)
+    switch (nativeErrorCode == -1 ? WSAGetLastError() : nativeErrorCode)
     {
         case 0:
             return 0;
@@ -1011,7 +1042,7 @@ void throwSocketError(const String& message, const std::source_location& locatio
     constexpr int               maxMessageSize {256};
     array<char, maxMessageSize> buffer {};
 
-    const auto windowsSocketError = static_cast<int>(GetLastError());
+    const auto windowsSocketError = static_cast<int>(WSAGetLastError());
     if (windowsSocketError != 0)
     {
         FormatMessage(
