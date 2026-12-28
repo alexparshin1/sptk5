@@ -57,9 +57,16 @@ ENDIF ()
 
 ADD_LIBRARY(sputil5 SHARED ${SPUTIL_SOURCES})
 
-OPTION(SPTK_ENABLE_JSON_SCHEMA "Enable JSON Schema validation with jsoncons headers" OFF)
+OPTION(SPTK_ENABLE_JSON_SCHEMA "Enable JSON Schema validation with jsoncons headers" ON)
 IF (SPTK_ENABLE_JSON_SCHEMA)
-    FIND_PATH(SPTK_JSONCONS_INCLUDE_DIR jsoncons_ext/jsonschema/jsonschema.hpp REQUIRED)
+    # jsoncons is vendored under jsoncons/ in this tree, so it needs no detection or system
+    # package - just point at it. An explicit SPTK_JSONCONS_INCLUDE_DIR overrides the default.
+    IF (NOT SPTK_JSONCONS_INCLUDE_DIR)
+        SET(SPTK_JSONCONS_INCLUDE_DIR "${CMAKE_SOURCE_DIR}/jsoncons/include")
+    ENDIF ()
+    IF (NOT EXISTS "${SPTK_JSONCONS_INCLUDE_DIR}/jsoncons_ext/jsonschema/jsonschema.hpp")
+        MESSAGE(FATAL_ERROR "SPTK JSON Schema support:  ${SPTK_JSONCONS_INCLUDE_DIR} does not contain jsoncons_ext/jsonschema/jsonschema.hpp")
+    ENDIF ()
     TARGET_INCLUDE_DIRECTORIES(sputil5 SYSTEM PRIVATE "${SPTK_JSONCONS_INCLUDE_DIR}")
     TARGET_COMPILE_DEFINITIONS(sputil5 PRIVATE SPTK_HAVE_JSONCONS)
 ENDIF ()
