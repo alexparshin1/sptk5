@@ -381,6 +381,7 @@
     <ROW File="ExportJSON.h" Component_="Attributes.h" FileName="EXPORT~1.H|ExportJSON.h" Attributes="0" SourcePath="..\..\..\Program Files\SPTK\include\sptk5\xdoc\ExportJSON.h" SelfReg="false"/>
     <ROW File="ExportXML.h" Component_="Attributes.h" FileName="EXPORT~2.H|ExportXML.h" Attributes="0" SourcePath="..\..\..\Program Files\SPTK\include\sptk5\xdoc\ExportXML.h" SelfReg="false"/>
     <ROW File="ImportXML.h" Component_="Attributes.h" FileName="IMPORT~1.H|ImportXML.h" Attributes="0" SourcePath="..\..\..\Program Files\SPTK\include\sptk5\xdoc\ImportXML.h" SelfReg="false"/>
+    <ROW File="JsonSchema.h" Component_="Attributes.h" FileName="JSONSC~1.H|JsonSchema.h" Attributes="0" SourcePath="..\..\..\Program Files\SPTK\include\sptk5\xdoc\JsonSchema.h" SelfReg="false"/>
     <ROW File="Node.h" Component_="Attributes.h" FileName="Node.h" Attributes="0" SourcePath="..\..\..\Program Files\SPTK\include\sptk5\xdoc\Node.h" SelfReg="false"/>
     <ROW File="NodeName.h" Component_="Attributes.h" FileName="NodeName.h" Attributes="0" SourcePath="..\..\..\Program Files\SPTK\include\sptk5\xdoc\NodeName.h" SelfReg="false"/>
     <ROW File="XMLDocType.h" Component_="Attributes.h" FileName="XMLDOC~1.H|XMLDocType.h" Attributes="0" SourcePath="..\..\..\Program Files\SPTK\include\sptk5\xdoc\XMLDocType.h" SelfReg="false"/>

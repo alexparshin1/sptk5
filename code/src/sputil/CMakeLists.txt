@@ -62,7 +62,7 @@ IF (SPTK_ENABLE_JSON_SCHEMA)
     # jsoncons is vendored under jsoncons/ in this tree, so it needs no detection or system
     # package - just point at it. An explicit SPTK_JSONCONS_INCLUDE_DIR overrides the default.
     IF (NOT SPTK_JSONCONS_INCLUDE_DIR)
-        SET(SPTK_JSONCONS_INCLUDE_DIR "${CMAKE_SOURCE_DIR}/jsoncons/include")
+        SET(SPTK_JSONCONS_INCLUDE_DIR "${SPTK_SOURCE_DIR}/jsoncons/include")
     ENDIF ()
     IF (NOT EXISTS "${SPTK_JSONCONS_INCLUDE_DIR}/jsoncons_ext/jsonschema/jsonschema.hpp")
         MESSAGE(FATAL_ERROR "SPTK JSON Schema support:  ${SPTK_JSONCONS_INCLUDE_DIR} does not contain jsoncons_ext/jsonschema/jsonschema.hpp")
