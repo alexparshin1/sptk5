@@ -138,6 +138,32 @@ void fatalHandler(void*, const char* message)
 
 } // namespace
 
+namespace {
+
+constexpr const char* functionStashKey = "\xff" "sptk_function";
+
+/// Deadline guard: clears the runtime deadline on every return path.
+class DeadlineGuard
+{
+public:
+    DeadlineGuard(RuntimeState& state, const std::chrono::milliseconds timeout)
+        : m_state(state)
+    {
+        m_state.deadline = chrono::steady_clock::now() + timeout;
+    }
+    ~DeadlineGuard()
+    {
+        m_state.deadline = chrono::steady_clock::time_point {};
+    }
+    DeadlineGuard(const DeadlineGuard&) = delete;
+    DeadlineGuard& operator=(const DeadlineGuard&) = delete;
+
+private:
+    RuntimeState& m_state;
+};
+
+} // namespace
+
 extern "C" int sptk_js_timeout_check(void* udata)
 {
     const auto* state = static_cast<const RuntimeState*>(udata);
@@ -218,11 +244,13 @@ bool JavaScriptEngine::evaluate(std::string_view script, std::string& result, st
                 std::to_string(m_impl->limits.maxScriptBytes) + " bytes)";
         return false;
     }
-    m_impl->state.deadline = chrono::steady_clock::now() + m_impl->limits.timeout;
-    const auto rc = duk_peval_lstring(m_impl->context, script.data(), script.size());
+    int rc = 0;
+    {
+        DeadlineGuard deadline(m_impl->state, m_impl->limits.timeout);
+        rc = duk_peval_lstring(m_impl->context, script.data(), script.size());
+    }
     // Converting the error after clearing the deadline keeps the error text from being cut short
     // when the script failed exactly on the timeout; the per-evaluation deadline is already spent.
-    m_impl->state.deadline = chrono::steady_clock::time_point {};
     duk_size_t length = 0;
     const char* text = duk_safe_to_lstring(m_impl->context, -1, &length);
     std::string value(text != nullptr ? std::string(text, length) : std::string());
@@ -233,6 +261,89 @@ bool JavaScriptEngine::evaluate(std::string_view script, std::string& result, st
         return true;
     }
     error = value.empty() ? "JavaScript evaluation failed" : std::move(value);
+    return false;
+}
+
+bool JavaScriptEngine::defineFunction(std::string_view parameterList, std::string_view body, std::string& error)
+{
+    error.clear();
+    if (!m_impl || m_impl->context == nullptr)
+    {
+        error = "JavaScript runtime is not available";
+        return false;
+    }
+    std::string source("(function(");
+    source.append(parameterList);
+    source.append("){\n");
+    source.append(body);
+    source.append("\n})");
+    if (source.size() > m_impl->limits.maxScriptBytes)
+    {
+        error = "Script is too large (" + std::to_string(source.size()) + " bytes, limit " +
+                std::to_string(m_impl->limits.maxScriptBytes) + " bytes)";
+        return false;
+    }
+
+    duk_context* ctx = m_impl->context;
+    duk_push_heap_stash(ctx);
+    const duk_idx_t stashIndex = duk_get_top_index(ctx);
+    int rc = 0;
+    {
+        DeadlineGuard deadline(m_impl->state, m_impl->limits.timeout);
+        rc = duk_peval_lstring(ctx, source.data(), source.size());
+    }
+    if (rc != 0)
+    {
+        duk_size_t length = 0;
+        const char* text = duk_safe_to_lstring(ctx, -1, &length);
+        error = text != nullptr ? std::string(text, length) : "JavaScript compile failed";
+        duk_pop(ctx);   // error
+        duk_pop(ctx);   // stash
+        return false;
+    }
+    // Stack: [stash, function]
+    duk_put_prop_string(ctx, stashIndex, functionStashKey);
+    duk_pop(ctx);
+    return true;
+}
+
+bool JavaScriptEngine::callFunction(const std::vector<std::string_view>& arguments, std::string& result, std::string& error)
+{
+    result.clear();
+    error.clear();
+    if (!m_impl || m_impl->context == nullptr)
+    {
+        error = "JavaScript runtime is not available";
+        return false;
+    }
+    duk_context* ctx = m_impl->context;
+    duk_push_heap_stash(ctx);
+    if (!duk_get_prop_string(ctx, -1, functionStashKey) || !duk_is_function(ctx, -1))
+    {
+        duk_pop_2(ctx);
+        error = "No JavaScript function has been defined";
+        return false;
+    }
+    duk_remove(ctx, -2); // remove stash, keep [function]
+    for (const auto argument: arguments)
+    {
+        duk_push_lstring(ctx, argument.data(), argument.size());
+    }
+    int rc = 0;
+    {
+        DeadlineGuard deadline(m_impl->state, m_impl->limits.timeout);
+        rc = duk_pcall(ctx, static_cast<duk_idx_t>(arguments.size()));
+    }
+    duk_size_t length = 0;
+    const char* text = duk_safe_to_lstring(ctx, -1, &length);
+    std::string value(text != nullptr ? std::string(text, length) : std::string());
+    duk_pop(ctx);
+    if (rc == 0)
+    {
+        result = std::move(value);
+        return true;
+    }
+    error = value.empty() ? "JavaScript call failed" : std::move(value);
     return false;
 }
 

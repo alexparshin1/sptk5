@@ -43,6 +43,7 @@
 #include <memory>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace sptk {
 
@@ -107,6 +108,34 @@ public:
      * @return True on success, false on any script or limit failure.
      */
     bool evaluate(std::string_view script, std::string& result, std::string& error);
+
+    /**
+     * @brief Compiles a function in this evaluator's sandbox without executing its body.
+     *
+     * The function is kept in the runtime's heap stash (not reachable from script globals) and
+     * replaces any function previously defined by this evaluator. It can then be invoked with
+     * callFunction() any number of times, each call bounded by the same time and memory limits.
+     *
+     * @param parameterList     Comma-separated ECMAScript parameter names, e.g. "payload, topic".
+     * @param body              Function body source, without the enclosing braces.
+     * @param error             Receives the compile error on failure.
+     * @return True when the function compiled, false on a syntax or limit error.
+     */
+    bool defineFunction(std::string_view parameterList, std::string_view body, std::string& error);
+
+    /**
+     * @brief Calls the function defined by defineFunction() with string arguments.
+     *
+     * Arguments are passed as ECMAScript strings built from the raw bytes (length preserved);
+     * the return value is coerced to a string. Each call gets the evaluator's timeout deadline
+     * and is bounded by its heap limit.
+     *
+     * @param arguments         Arguments in parameter order.
+     * @param result            Receives the return value on success.
+     * @param error             Receives the runtime/timeout/limit error on failure.
+     * @return True on success, false on failure.
+     */
+    bool callFunction(const std::vector<std::string_view>& arguments, std::string& result, std::string& error);
 
     /**
      * @return The effective limits this evaluator was created with.
