@@ -18,6 +18,21 @@ compiled into the SPTK/XMQ binary at build time, so no C compiler is present on 
 - C99 is required (a strict `-std=c89` build fails on Duktape's 64-bit constants); GCC, Clang,
   MinGW-w64 and MSVC are supported by the upstream config.
 
+## Wrapper and build integration
+
+`sptk5/JavaScript.h` (`sptk::JavaScriptEngine`) and `src/sputil/core/JavaScript.cpp` wrap the
+runtime: a per-engine heap with the custom memory allocator (`Limits::maxMemoryBytes`), a
+wall-clock deadline enforced by `sptk_js_timeout_check` (`Limits::timeout`), a source-size cap
+(`Limits::maxScriptBytes`), the `Duktape` global removed before the first evaluation, and
+`bool evaluate(script, result, error)`. `src/sputil/CMakeLists.txt` compiles `duktape.c` and
+`JavaScript.cpp` into `sputil5` and adds this directory to its private include path. The header
+is installed with the other `sptk5/*.h` headers.
+
+The wrapper was checked against the built `libsputil5.so` on thinker10 (gcc 16.2 / clang 21):
+JSON transform, syntax/runtime errors, stack overflow, 150 ms timeout (also through nested
+`try/catch`), 2 MiB memory bomb followed by a working evaluation, oversized script refused, and
+`typeof Duktape/require/process` all `undefined`.
+
 ## Spike program
 
 `spike.cpp` drives a 2 MiB custom-allocator heap (`duk_create_heap` with alloc/realloc/free)

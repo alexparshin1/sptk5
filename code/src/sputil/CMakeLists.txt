@@ -55,7 +55,13 @@ IF (PCRE_FLAG OR PCRE2_FLAG)
     SET(SPUTIL_SOURCES ${SPUTIL_SOURCES} core/RegularExpression.cpp)
 ENDIF ()
 
+# Duktape 2.7 is vendored under duktape/ beside jsoncons/: no system package and no runtime
+# library are needed. It is compiled into the library because the broker's transformation
+# policies use it (ES5.1 JavaScript sandbox, C99 source).
+SET(SPUTIL_SOURCES ${SPUTIL_SOURCES} ${SPTK_SOURCE_DIR}/duktape/duktape.c core/JavaScript.cpp)
+
 ADD_LIBRARY(sputil5 SHARED ${SPUTIL_SOURCES})
+TARGET_INCLUDE_DIRECTORIES(sputil5 PRIVATE "${SPTK_SOURCE_DIR}/duktape")
 
 OPTION(SPTK_ENABLE_JSON_SCHEMA "Enable JSON Schema validation with jsoncons headers" ON)
 IF (SPTK_ENABLE_JSON_SCHEMA)
