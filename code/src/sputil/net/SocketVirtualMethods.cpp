@@ -51,6 +51,9 @@
 
 #include <fcntl.h>
 #include <fstream>
+#include <limits>
+#include <mutex>
+#include <unordered_map>
 #include <thread>
 #include <sstream> // libc++
 
@@ -105,9 +108,37 @@ void SocketVirtualMethods::openAddressUnlocked(const sockaddr_in& addr, const Op
     auto result = 0;
     auto currentOperation = "connect";
 
+#ifdef _WIN32
+    struct ConnectEvent
+    {
+        WSAEVENT handle {WSA_INVALID_EVENT};
+        ~ConnectEvent()
+        {
+            if (handle != WSA_INVALID_EVENT)
+            {
+                WSACloseEvent(handle);
+            }
+        }
+    } connectEvent;
+#endif
+
     switch (openMode)
     {
         case OpenMode::CONNECT:
+#ifdef _WIN32
+            for (int bindAttempt = 0; ; ++bindAttempt)
+            {
+                if (bindAttempt > 0)
+                {
+                    closeUnlocked();
+                    m_socketFd = socket(m_domain, m_type, m_protocol);
+                    if (m_socketFd == INVALID_SOCKET)
+                    {
+                        throwSocketError("Can't create socket");
+                    }
+                    m_blockingMode = true;
+                }
+#endif
             if (clientBindAddress != nullptr && clientBindAddress[0] != 0)
             {
                 // Client sockets must not set SO_REUSEPORT: on FreeBSD it lets bind(0) hand out
@@ -120,6 +151,31 @@ void SocketVirtualMethods::openAddressUnlocked(const sockaddr_in& addr, const Op
             if (timeoutMS != 0)
             {
                 setBlockingModeUnlocked(false);
+#ifdef _WIN32
+                bool retryBind = false;
+#endif
+#ifdef _WIN32
+                // WSAPoll can report POLLWRNORM before a non-blocking connect has actually
+                // completed, and SO_CONNECT_TIME can already be 0 at that point; a setsockopt()
+                // on the still-connecting socket then fails with WSAEINVAL. WSAEventSelect's
+                // FD_CONNECT is the documented completion signal (success or error).
+                connectEvent.handle = WSACreateEvent();
+                if (connectEvent.handle == WSA_INVALID_EVENT)
+                {
+                    closeUnlocked();
+                    throwSocketError("Can't create socket event");
+                }
+                if (WSAEventSelect(m_socketFd, connectEvent.handle, FD_CONNECT) != 0)
+                {
+                    const auto error = static_cast<int>(WSAGetLastError());
+                    WSACloseEvent(connectEvent.handle);
+                    connectEvent.handle = WSA_INVALID_EVENT;
+                    closeUnlocked();
+                    WSASetLastError(error);
+                    throwSocketError("Can't select socket events");
+                }
+                WSAResetEvent(connectEvent.handle);
+#endif
                 result = connect(m_socketFd, bit_cast<const sockaddr*>(&addr), sizeof(sockaddr_in));
                 if (result == -1)
                 {
@@ -131,90 +187,80 @@ void SocketVirtualMethods::openAddressUnlocked(const sockaddr_in& addr, const Op
                         case ECONNREFUSED:
                             closeUnlocked();
                             throw Exception("Connection refused");
+#ifdef _WIN32
+                        case EADDRINUSE:
+                            if (clientBindAddress != nullptr && clientBindAddress[0] != 0 && bindAttempt < 65535)
+                            {
+                                // A client source port left in TIME_WAIT on this address: take the
+                                // next port from the per-address allocator instead of failing.
+                                retryBind = true;
+                            }
+                            break;
+#endif
                         default:
                             break;
                     }
                 }
+#ifdef _WIN32
+                if (retryBind)
+                {
+                    WSAEventSelect(m_socketFd, nullptr, 0);
+                    WSACloseEvent(connectEvent.handle);
+                    connectEvent.handle = WSA_INVALID_EVENT;
+                    closeUnlocked();
+                    continue;
+                }
+#endif
                 try
                 {
 #ifdef _WIN32
-                    // Windows can report POLLWRNORM before the non-blocking connect is complete;
-                    // setsockopt() on a connection still in flight then fails with WSAEINVAL (seen
-                    // as "Connection is closed" while the error was read with GetLastError). The
-                    // SO_CONNECT_TIME option says -1 until the connection is established and
-                    // answers in microseconds on success, unlike SO_ERROR which stalls for 1-2
-                    // system timer ticks (8-25ms) after a completed connect. Ask SO_ERROR only
-                    // while SO_CONNECT_TIME still says -1, to tell a failed connect from a pending
-                    // one and let a pending one wait for the completion.
-                    constexpr int socketConnectTimeOption = 0x700C; // SO_CONNECT_TIME
-                    const auto deadline = chrono::steady_clock::now() + timeout;
-                    auto connected = false;
-                    while (!connected)
+                    if (result != 0)
                     {
-                        WSAPOLLFD connectPoll {};
-                        connectPoll.fd = m_socketFd;
-                        connectPoll.events = POLLWRNORM;
-
-                        // Tight spin for the first 2 ms keeps a fast local connection free of the
-                        // timer-tick wake-up WSAPoll adds once it has to wait.
-                        const auto spinUntil = min(deadline, chrono::steady_clock::now() + chrono::milliseconds(2));
-                        int pollResult = 0;
+                        const auto deadline = chrono::steady_clock::now() + timeout;
                         for (;;)
                         {
-                            connectPoll.revents = 0;
-                            pollResult = WSAPoll(&connectPoll, 1, 0);
-                            if (pollResult == SOCKET_ERROR)
-                            {
-                                throwSocketError("WSAPoll error");
-                            }
-                            if (pollResult > 0 && connectPoll.revents != 0)
-                            {
-                                break;
-                            }
-                            if (chrono::steady_clock::now() >= spinUntil)
-                            {
-                                break;
-                            }
-                            this_thread::yield();
-                        }
-
-                        if (pollResult == 0 || connectPoll.revents == 0)
-                        {
-                            const auto remaining = duration_cast<chrono::milliseconds>(deadline - chrono::steady_clock::now());
-                            if (remaining.count() <= 0)
+                            const auto remaining = duration_cast<chrono::milliseconds>(
+                                deadline - chrono::steady_clock::now()).count();
+                            const DWORD waitMs = remaining <= 0 ? 0 :
+                                remaining > static_cast<long long>(numeric_limits<DWORD>::max()) ?
+                                    INFINITE : static_cast<DWORD>(remaining);
+                            const DWORD wait = WSAWaitForMultipleEvents(
+                                1, &connectEvent.handle, TRUE, waitMs, FALSE);
+                            if (wait == WSA_WAIT_TIMEOUT)
                             {
                                 throw Exception("Connection timeout");
                             }
-                            connectPoll.revents = 0;
-                            pollResult = WSAPoll(&connectPoll, 1, static_cast<int>(remaining.count()));
-                            if (pollResult == SOCKET_ERROR)
+                            if (wait == WSA_WAIT_FAILED || wait == WSA_WAIT_IO_COMPLETION)
                             {
-                                throwSocketError("WSAPoll error");
+                                throwSocketError("Can't wait for connection");
                             }
-                            if (pollResult == 0)
+                            WSANETWORKEVENTS networkEvents {};
+                            if (WSAEnumNetworkEvents(m_socketFd, connectEvent.handle, &networkEvents) != 0)
                             {
-                                throw Exception("Connection timeout");
+                                throwSocketError("Can't read socket events");
                             }
-                        }
-
-                        int connectTime = -1;
-                        getOptionUnlocked(SOL_SOCKET, socketConnectTimeOption, connectTime);
-                        if (connectTime != -1)
-                        {
-                            connected = true;
+                            if ((networkEvents.lNetworkEvents & FD_CONNECT) == 0)
+                            {
+                                continue;
+                            }
+                            if (networkEvents.iErrorCode[FD_CONNECT_BIT] != 0)
+                            {
+                                const auto connectError = networkEvents.iErrorCode[FD_CONNECT_BIT];
+                                if (connectError == WSAEADDRINUSE && clientBindAddress != nullptr &&
+                                    clientBindAddress[0] != 0 && bindAttempt < 65535)
+                                {
+                                    retryBind = true;
+                                    break;
+                                }
+                                WSASetLastError(connectError);
+                                throwSocketError("Can't connect");
+                            }
                             break;
                         }
-                        getOptionUnlocked(SOL_SOCKET, SO_ERROR, result);
-                        if (result != 0)
-                        {
-                            throwSocketError("Can't connect");
-                        }
-                        if (chrono::steady_clock::now() >= deadline)
-                        {
-                            throw Exception("Connection timeout");
-                        }
-                        this_thread::sleep_for(chrono::milliseconds(1));
                     }
+                    WSAEventSelect(m_socketFd, nullptr, 0);
+                    WSACloseEvent(connectEvent.handle);
+                    connectEvent.handle = WSA_INVALID_EVENT;
 #else
                     if (!readyToWriteUnlocked(timeout))
                     {
@@ -232,6 +278,13 @@ void SocketVirtualMethods::openAddressUnlocked(const sockaddr_in& addr, const Op
                     closeUnlocked();
                     throw;
                 }
+#ifdef _WIN32
+                if (retryBind)
+                {
+                    closeUnlocked();
+                    continue;
+                }
+#endif
                 result = 0;
                 setBlockingModeUnlocked(true);
             }
@@ -246,6 +299,10 @@ void SocketVirtualMethods::openAddressUnlocked(const sockaddr_in& addr, const Op
                     result = connect(m_socketFd, bit_cast<const sockaddr*>(&addr), sizeof(sockaddr_in));
                 } while (result == -1 && getSocketError() == EINTR);
             }
+#ifdef _WIN32
+                break;
+            }
+#endif
             break;
 
         case OpenMode::BIND:
@@ -558,6 +615,56 @@ void SocketVirtualMethods::bindUnlocked(const char* address, const uint32_t port
     }
 
     addr.sin_port = htons(static_cast<uint16_t>(portNumber));
+
+#ifdef _WIN32
+    if (portNumber == 0 && address != nullptr && m_type == SOCK_STREAM)
+    {
+        // Windows lets bind(port 0) pick only a globally unique port across all local addresses,
+        // so 29 source addresses still share one dynamic range and a 100K/500K run runs out of
+        // ports - and TIME_WAIT ports are handed out again and then fail asynchronously at
+        // connect(). Binding an explicit port to a specific source address is independent per
+        // address on Windows. Cycle through the range per address and let the caller retry when
+        // the chosen port is still in TIME_WAIT.
+        static std::mutex                                 portMutex;
+        static std::unordered_map<std::string, uint32_t> nextPorts;
+        constexpr uint32_t firstClientPort = 10000;
+        constexpr uint32_t lastClientPort = 65535;
+        constexpr uint32_t clientPortCount = lastClientPort - firstClientPort + 1;
+        uint32_t candidate = firstClientPort;
+        int      lastError = 0;
+        {
+            const std::lock_guard lock(portMutex);
+            auto [it, inserted] = nextPorts.try_emplace(address, 0);
+            if (inserted)
+            {
+                // Start away from the range a previous process likely left in TIME_WAIT.
+                const uint32_t seed = static_cast<uint32_t>(
+                    GetTickCount64() ^ (static_cast<uint64_t>(GetCurrentProcessId()) * 2654435761ULL));
+                it->second = firstClientPort + seed % clientPortCount;
+            }
+            for (uint32_t attempt = 0; attempt < clientPortCount; ++attempt)
+            {
+                candidate = it->second;
+                it->second = candidate >= lastClientPort ? firstClientPort : candidate + 1;
+                addr.sin_port = htons(static_cast<uint16_t>(candidate));
+                if (::bind(m_socketFd, bit_cast<sockaddr*>(&addr), sizeof(addr)) == 0)
+                {
+                    return;
+                }
+                lastError = static_cast<int>(WSAGetLastError());
+                if (lastError != WSAEADDRINUSE && lastError != WSAEACCES && lastError != WSAEINVAL)
+                {
+                    break;
+                }
+            }
+        }
+        if (lastError != 0)
+        {
+            WSASetLastError(lastError);
+        }
+        throwSocketError("Can't bind socket to port " + to_string(candidate));
+    }
+#endif
 
     if (reusePort)
     {
@@ -1029,6 +1136,20 @@ int getSocketError(int nativeErrorCode)
         case WSAEWOULDBLOCK:
         case EINPROGRESS:
             return EAGAIN;
+        case WSAEADDRINUSE:
+            return EADDRINUSE;
+        case WSAEACCES:
+            return EACCES;
+        case WSAEADDRNOTAVAIL:
+            return EADDRNOTAVAIL;
+        case WSAETIMEDOUT:
+            return ETIMEDOUT;
+        case WSAENOBUFS:
+            return ENOBUFS;
+        case WSAEHOSTUNREACH:
+            return EHOSTUNREACH;
+        case WSAENETDOWN:
+            return ENETDOWN;
         default:
             break;
     }
