@@ -40,6 +40,11 @@
 #include <sptk5/Buffer.h>
 #include <sptk5/SystemException.h>
 #include <sys/stat.h>
+#ifndef _WIN32
+#include <cerrno>
+#include <fcntl.h>
+#include <unistd.h>
+#endif
 
 using namespace std;
 using namespace sptk;
@@ -51,6 +56,45 @@ Buffer::Buffer(const string_view str)
 
 void Buffer::loadFromFile(const std::filesystem::path& fileName)
 {
+#ifndef _WIN32
+    const int file = ::open(fileName.string().c_str(), O_RDONLY);
+    if (file == -1)
+    {
+        throw SystemException("Can't open file " + fileName.string() + " for reading");
+    }
+
+    struct stat fileStat = {};
+    if (::fstat(file, &fileStat) != 0)
+    {
+        ::close(file);
+        throw Exception("Can't get file size for '" + fileName.string() + "'");
+    }
+
+    const auto size = static_cast<size_t>(fileStat.st_size);
+    reset(size + 1);
+    size_t total = 0;
+    while (total < size)
+    {
+        const auto bytesRead = ::read(file, data() + total, size - total);
+        if (bytesRead < 0)
+        {
+            if (errno == EINTR) continue;
+            ::close(file);
+            throw SystemException("Can't read from file " + fileName.string());
+        }
+        if (bytesRead == 0) break;
+        total += static_cast<size_t>(bytesRead);
+    }
+    if (::close(file) != 0)
+    {
+        throw SystemException("Can't close file " + fileName.string());
+    }
+    if (total != size)
+    {
+        throw SystemException("Can't read from file " + fileName.string());
+    }
+    bytes(total);
+#else
     FILE* file = fopen(fileName.string().c_str(), "rb");
 
     if (file == nullptr)
@@ -80,10 +124,35 @@ void Buffer::loadFromFile(const std::filesystem::path& fileName)
     {
         throw SystemException("Can't close file " + fileName.string());
     }
+#endif
 }
 
 void Buffer::saveToFile(const std::filesystem::path& fileName) const
 {
+#ifndef _WIN32
+    const int file = ::open(fileName.string().c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0666);
+    if (file == -1)
+    {
+        throw SystemException("Can't open file " + fileName.string() + " for writing");
+    }
+
+    size_t written = 0;
+    while (written < bytes())
+    {
+        const auto result = ::write(file, data() + written, bytes() - written);
+        if (result < 0)
+        {
+            if (errno == EINTR) continue;
+            ::close(file);
+            throw SystemException("Can't write to file " + fileName.string());
+        }
+        written += static_cast<size_t>(result);
+    }
+    if (::close(file) != 0)
+    {
+        throw SystemException("Can't close file " + fileName.string());
+    }
+#else
     FILE* file = fopen(fileName.string().c_str(), "wb");
 
     if (file == nullptr)
@@ -97,6 +166,7 @@ void Buffer::saveToFile(const std::filesystem::path& fileName) const
     {
         throw SystemException("Can't close file " + fileName.string());
     }
+#endif
 }
 
 Buffer& Buffer::operator=(const String& str)

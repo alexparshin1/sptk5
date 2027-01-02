@@ -110,7 +110,11 @@ void SocketVirtualMethods::openAddressUnlocked(const sockaddr_in& addr, const Op
         case OpenMode::CONNECT:
             if (clientBindAddress != nullptr && clientBindAddress[0] != 0)
             {
-                bindUnlocked(clientBindAddress, 0, reusePort);
+                // Client sockets must not set SO_REUSEPORT: on FreeBSD it lets bind(0) hand out
+                // a port already used for the same destination, and connect() then fails with
+                // EADDRINUSE. The caller treats only EINPROGRESS as in progress, so that error
+                // was left waiting for the connect timeout on a socket that never connected.
+                bindUnlocked(clientBindAddress, 0, false);
             }
 
             if (timeoutMS != 0)
